@@ -14,8 +14,8 @@ namespace DotnetServiceScaffold.Presentation.Controllers;
 /// API endpoints for service registration and management.
 /// </summary>
 [ApiController]
-[Route("api/[controller]")]
-[Produces("application/json")]
+[Route(ServiceControllerConstants.BaseRoute)]
+[Produces(ServiceControllerConstants.JsonContentType)]
 public class ServiceController : ControllerBase, IServiceController
 {
     private readonly IServiceManagementService _serviceManagementService;
@@ -42,7 +42,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// <param name="request">The service registration details.</param>
     /// <param name="cancellationToken">A token that can be used to cancel the operation.</param>
     /// <returns>An action result containing the registered service.</returns>
-    [HttpPost("register")]
+    [HttpPost(ServiceControllerConstants.RegisterRoute)]
     [ProducesResponseType(StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
@@ -79,13 +79,15 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (ServiceValidationException ex)
         {
-            _logger.LogWarning("Service registration validation error: {Errors}", string.Join(", ", ex.Errors));
-            return BadRequest(new { error = "Validation failed", details = ex.Errors });
+            _logger.LogWarning(
+                ServiceControllerConstants.LogRegistrationValidationError,
+                string.Join(ServiceControllerConstants.ValidationErrorSeparator, ex.Errors));
+            return BadRequest(new { error = ServiceControllerConstants.ValidationFailedMessage, details = ex.Errors });
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Service registration error");
-            return StatusCode(500, new { error = "Registration failed" });
+            _logger.LogError(ex, ServiceControllerConstants.LogRegistrationError);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.RegistrationFailedMessage });
         }
     }
 
@@ -95,7 +97,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// <param name="serviceId">The identifier of the service to retrieve.</param>
     /// <param name="cancellationToken">A token that can be used to cancel the operation.</param>
     /// <returns>An action result containing the service information.</returns>
-    [HttpGet("{serviceId}")]
+    [HttpGet(ServiceControllerConstants.ServiceIdRoute)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetService(Guid serviceId, CancellationToken cancellationToken = default)
@@ -107,8 +109,8 @@ public class ServiceController : ControllerBase, IServiceController
 
             if (service is null)
             {
-                _logger.LogWarning("Service not found: {ServiceId}", serviceId);
-                return NotFound(new { error = "Service not found" });
+                _logger.LogWarning(ServiceControllerConstants.LogServiceNotFound, serviceId);
+                return NotFound(new { error = ServiceControllerConstants.ServiceNotFoundMessage });
             }
 
             var successRate = await _serviceManagementService.GetServiceSuccessRateAsync(serviceId);
@@ -124,7 +126,7 @@ public class ServiceController : ControllerBase, IServiceController
                     service.Status,
                     service.Version,
                     service.IsEnabled,
-                    successRate = $"{successRate:F2}%",
+                    successRate = successRate.ToString(ServiceControllerConstants.SuccessRateFormat) + ServiceControllerConstants.PercentSymbol,
                     service.LastHealthCheckAt,
                     service.CreatedAt
                 }
@@ -132,8 +134,8 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error retrieving service {ServiceId}", serviceId);
-            return StatusCode(500, new { error = "Error retrieving service" });
+            _logger.LogError(ex, ServiceControllerConstants.LogRetrieveServiceError, serviceId);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.RetrieveServiceErrorMessage });
         }
     }
 
@@ -167,8 +169,8 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error listing services");
-            return StatusCode(500, new { error = "Error listing services" });
+            _logger.LogError(ex, ServiceControllerConstants.LogListServicesError);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.ListServicesErrorMessage });
         }
     }
 
@@ -178,7 +180,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// <param name="ownerId">The identifier of the service owner.</param>
     /// <param name="cancellationToken">A token that can be used to cancel the operation.</param>
     /// <returns>An action result containing the services owned by the specified user.</returns>
-    [HttpGet("owner/{ownerId}")]
+    [HttpGet(ServiceControllerConstants.OwnerRoute)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<IActionResult> GetServicesByOwner(Guid ownerId, CancellationToken cancellationToken = default)
     {
@@ -202,8 +204,8 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error retrieving services for owner {OwnerId}", ownerId);
-            return StatusCode(500, new { error = "Error retrieving services" });
+            _logger.LogError(ex, ServiceControllerConstants.LogRetrieveOwnerServicesError, ownerId);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.RetrieveOwnerServicesErrorMessage });
         }
     }
 
@@ -214,7 +216,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// <param name="request">The details describing why the service is being disabled.</param>
     /// <param name="cancellationToken">A token that can be used to cancel the operation.</param>
     /// <returns>An action result containing the disabled service.</returns>
-    [HttpPost("{serviceId}/disable")]
+    [HttpPost(ServiceControllerConstants.DisableRoute)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> DisableService(
@@ -245,8 +247,8 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error disabling service {ServiceId}", serviceId);
-            return StatusCode(500, new { error = "Error disabling service" });
+            _logger.LogError(ex, ServiceControllerConstants.LogDisableServiceError, serviceId);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.DisableServiceErrorMessage });
         }
     }
 
@@ -255,7 +257,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// </summary>
     /// <param name="serviceId">The identifier of the service to enable.</param>
     /// <returns>An action result containing the enabled service.</returns>
-    [HttpPost("{serviceId}/enable")]
+    [HttpPost(ServiceControllerConstants.EnableRoute)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> EnableService(Guid serviceId)
@@ -281,8 +283,8 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error enabling service {ServiceId}", serviceId);
-            return StatusCode(500, new { error = "Error enabling service" });
+            _logger.LogError(ex, ServiceControllerConstants.LogEnableServiceError, serviceId);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.EnableServiceErrorMessage });
         }
     }
 
@@ -291,7 +293,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// </summary>
     /// <param name="serviceId">The identifier of the service to deregister.</param>
     /// <returns>An action result indicating the outcome of the operation.</returns>
-    [HttpDelete("{serviceId}/registration")]
+    [HttpDelete(ServiceControllerConstants.DeregisterRoute)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> DeregisterService(Guid serviceId)
@@ -304,13 +306,13 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (ServiceNotFoundException ex)
         {
-            _logger.LogWarning("Service not found for deregistration: {ServiceId}", serviceId);
+            _logger.LogWarning(ServiceControllerConstants.LogServiceNotFoundForDeregistration, serviceId);
             return NotFound(new { error = ex.Message });
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error deregistering service {ServiceId}", serviceId);
-            return StatusCode(500, new { error = "Error deregistering service" });
+            _logger.LogError(ex, ServiceControllerConstants.LogDeregisterServiceError, serviceId);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.DeregisterServiceErrorMessage });
         }
     }
 
@@ -318,7 +320,7 @@ public class ServiceController : ControllerBase, IServiceController
     /// Gets unhealthy services that need attention.
     /// </summary>
     /// <returns>An action result containing the unhealthy services.</returns>
-    [HttpGet("health/unhealthy")]
+    [HttpGet(ServiceControllerConstants.UnhealthyRoute)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<IActionResult> GetUnhealthyServices()
     {
@@ -342,8 +344,8 @@ public class ServiceController : ControllerBase, IServiceController
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error retrieving unhealthy services");
-            return StatusCode(500, new { error = "Error retrieving unhealthy services" });
+            _logger.LogError(ex, ServiceControllerConstants.LogRetrieveUnhealthyServicesError);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ServiceControllerConstants.RetrieveUnhealthyServicesErrorMessage });
         }
     }
 }
