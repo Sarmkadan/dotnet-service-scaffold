@@ -31,6 +31,9 @@ public class MetricsController : ControllerBase, IMetricsController
         IMetricsService metricsService,
         ILogger<MetricsController> logger)
     {
+        ArgumentNullException.ThrowIfNull(metricsService);
+        ArgumentNullException.ThrowIfNull(logger);
+
         _metricsService = metricsService;
         _logger = logger;
     }
