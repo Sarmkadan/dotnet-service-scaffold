@@ -51,13 +51,15 @@ public class MetricsService : IMetricsService
     /// Increments a counter metric.
     /// </summary>
     /// <param name="metricName">The name of the counter metric.</param>
-    /// <param name="value">The value to add to the counter.</param>
+    /// <param name="value">The value to add to the counter. Must not be negative.</param>
     /// <param name="tags">Optional tags used to distinguish the metric.</param>
     /// <exception cref="ArgumentException"><paramref name="metricName"/> is empty.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="metricName"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="value"/> is negative.</exception>
     public void IncrementCounter(string metricName, long value = 1, IDictionary<string, string>? tags = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(metricName);
+        ArgumentOutOfRangeException.ThrowIfNegative(value);
         _logger.LogInformation("Starting IncrementCounter for metric {MetricName} with value {Value}", metricName, value);
 
         var key = BuildMetricKey(metricName, tags);
@@ -101,13 +103,15 @@ public class MetricsService : IMetricsService
     /// Records a timing metric in milliseconds.
     /// </summary>
     /// <param name="metricName">The name of the timing metric.</param>
-    /// <param name="elapsedMs">The elapsed time, in milliseconds.</param>
+    /// <param name="elapsedMs">The elapsed time, in milliseconds. Must not be negative.</param>
     /// <param name="tags">Optional tags used to distinguish the metric.</param>
     /// <exception cref="ArgumentException"><paramref name="metricName"/> is empty.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="metricName"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="elapsedMs"/> is negative.</exception>
     public void RecordTiming(string metricName, long elapsedMs, IDictionary<string, string>? tags = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(metricName);
+        ArgumentOutOfRangeException.ThrowIfNegative(elapsedMs);
         _logger.LogInformation("Starting RecordTiming for metric {MetricName} with elapsed {ElapsedMs}ms", metricName, elapsedMs);
 
         var key = BuildMetricKey(metricName, tags);
