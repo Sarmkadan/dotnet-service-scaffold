@@ -51,6 +51,33 @@ public class MetricsServiceTests
     }
 
     [Fact]
+    public void IncrementCounter_WithEmptyMetricName_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.IncrementCounter(string.Empty));
+    }
+
+    [Fact]
+    public void IncrementCounter_WithNegativeValue_ThrowsArgumentOutOfRangeException()
+    {
+        // Act & Assert
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => _sut.IncrementCounter("test_counter", -1));
+        Assert.Equal("value", ex.ParamName);
+        Assert.Empty(GetMetricsInternal());
+    }
+
+    [Fact]
+    public void IncrementCounter_WithZeroValue_IsAccepted()
+    {
+        // Act
+        _sut.IncrementCounter("zero_counter", 0);
+
+        // Assert
+        Assert.True(GetMetricsInternal().TryGetValue("zero_counter", out var metric));
+        Assert.Equal(0, metric.Value);
+    }
+
+    [Fact]
     public void RecordGauge_WithValidParameters_SetsGaugeValue()
     {
         // Arrange
@@ -102,6 +129,95 @@ public class MetricsServiceTests
         Assert.Equal(1, metric.Count);
         Assert.Equal(elapsedMs, metric.Min);
         Assert.Equal(elapsedMs, metric.Max);
+    }
+
+    [Fact]
+    public void RecordTiming_WithNullMetricName_ThrowsArgumentNullException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>(() => _sut.RecordTiming(null!, 10L));
+    }
+
+    [Fact]
+    public void RecordTiming_WithEmptyMetricName_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordTiming(string.Empty, 10L));
+    }
+
+    [Fact]
+    public void RecordTiming_WithNegativeElapsed_ThrowsArgumentOutOfRangeException()
+    {
+        // Act & Assert
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => _sut.RecordTiming("test_timing", -5L));
+        Assert.Equal("elapsedMs", ex.ParamName);
+        Assert.Empty(GetMetricsInternal());
+    }
+
+    [Fact]
+    public void RecordTiming_WithZeroElapsed_IsAccepted()
+    {
+        // Act
+        _sut.RecordTiming("zero_timing", 0L);
+
+        // Assert
+        Assert.True(GetMetricsInternal().TryGetValue("zero_timing", out var metric));
+        Assert.Equal(0L, metric.Min);
+    }
+
+    [Fact]
+    public void RecordGauge_WithNullMetricName_ThrowsArgumentNullException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>(() => _sut.RecordGauge(null!, 1.0));
+    }
+
+    [Fact]
+    public void RecordGauge_WithEmptyMetricName_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordGauge(string.Empty, 1.0));
+    }
+
+    [Fact]
+    public void RecordHistogram_WithNullMetricName_ThrowsArgumentNullException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>(() => _sut.RecordHistogram(null!, 1.0, new[] { 1.0 }));
+    }
+
+    [Fact]
+    public void RecordHistogram_WithEmptyMetricName_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram(string.Empty, 1.0, new[] { 1.0 }));
+    }
+
+    [Fact]
+    public async Task MeasureAsync_WithNullMetricName_ThrowsArgumentNullException()
+    {
+        // Arrange
+        Func<Task<int>> operation = () => Task.FromResult(1);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>(() => _sut.MeasureAsync<int>(null!, operation));
+    }
+
+    [Fact]
+    public async Task MeasureAsync_WithEmptyMetricName_ThrowsArgumentException()
+    {
+        // Arrange
+        Func<Task<int>> operation = () => Task.FromResult(1);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() => _sut.MeasureAsync(string.Empty, operation));
+    }
+
+    [Fact]
+    public async Task MeasureAsync_WithNullOperation_ThrowsArgumentNullException()
+    {
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>(() => _sut.MeasureAsync<int>("test_measure", null!));
     }
 
     [Fact]
@@ -179,6 +295,16 @@ public class MetricsServiceTests
         // Act & Assert
         // The implementation guards buckets with ArgumentNullException.ThrowIfNull.
         Assert.Throws<ArgumentNullException>(() => _sut.RecordHistogram("test", 1.0, null!));
+    }
+
+    [Fact]
+    public void RecordHistogram_WithEmptyMetricName_DoesNotRecordAnything()
+    {
+        // Act
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram("", 1.0, new[] { 1.0 }));
+
+        // Assert
+        Assert.Empty(GetMetricsInternal());
     }
 
     [Fact]
