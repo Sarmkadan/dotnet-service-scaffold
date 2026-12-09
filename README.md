@@ -209,6 +209,47 @@ builder.Services.Configure<HostOptions>(builder.Configuration.GetSection("HostOp
 
 Keep the container's kill grace period above this value (see [Dockerfile and Kubernetes](#dockerfile-and-kubernetes)). Otherwise the runtime is killed before the host finishes shutting down.
 
+### GracefulShutdown helper
+
+`DotnetServiceScaffold.Shared.Utilities.GracefulShutdown` is a standalone helper for running named cleanup handlers with a single deadline. It is not registered in DI, and `Program.cs` does not call it. Wire it up yourself when you need it.
+
+**Shutdown sequence**
+
+1. At startup, call `Register(name, handler)` for each cleanup action. Each handler receives a `CancellationToken`.
+2. When shutdown is requested, call `ShutdownAsync(timeout, ct)` once. This sets `IsShutdownStarted` to `true` and starts every registered handler.
+3. All handlers run concurrently. `ShutdownAsync` completes when every handler has finished.
+
+**Ordering guarantees**
+
+- There is no start or completion order. Handlers run concurrently, and a handler must not assume that another one has finished.
+- Every handler that was registered before `ShutdownAsync` is started. Registrations made after shutdown begins are rejected with `InvalidOperationException`.
+- Shutdown runs at most once per instance. A second call throws `InvalidOperationException`, even if the first call timed out.
+- A rejected argument (duplicate name, duplicate handler instance, `null`, or non-positive timeout) leaves the instance unchanged. Shutdown can still be called with a valid timeout.
+
+**Timeout behavior**
+
+- `timeout` starts when `ShutdownAsync` is called. When it elapses, the handler token is cancelled and `ShutdownAsync` throws `TimeoutException`.
+- The timeout only signals handlers. A handler that ignores its token keeps running after `TimeoutException` is thrown, and nothing waits for it. Handlers should pass the token to every awaited call so they can stop promptly.
+- `cancellationToken` stops only the wait. It throws `OperationCanceledException` and does not cancel the handler tokens.
+- If one or more handlers throw, `ShutdownAsync` throws one of their exceptions once they have all finished or the timeout has elapsed. Other exceptions are not surfaced.
+
+```csharp
+var shutdown = new GracefulShutdown();
+shutdown.Register("cache-flush", ct => cache.FlushAsync(ct));
+shutdown.Register("queue-drain", ct => queue.DrainAsync(ct));
+
+try
+{
+    await shutdown.ShutdownAsync(TimeSpan.FromSeconds(10));
+}
+catch (TimeoutException)
+{
+    // Some handlers did not finish in time. They may still be running.
+}
+```
+
+Pick `timeout` to be less than `HostOptions.ShutdownTimeout`. Otherwise the host can stop before the helper reports a timeout.
+
 ### BackgroundService and CancellationToken
 
 Every `BackgroundService` receives `stoppingToken`. Pass it to every awaited call, and end the loop when it is cancelled. The repo's `ServiceHeartbeatBackgroundService` follows this pattern. The example below runs a periodic cleanup and creates a scope per run, because the scaffold's services (including `IHealthCheckService`) are scoped while a hosted service is a singleton.
