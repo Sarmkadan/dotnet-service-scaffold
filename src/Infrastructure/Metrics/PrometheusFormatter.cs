@@ -14,8 +14,11 @@ namespace DotnetServiceScaffold.Infrastructure.Metrics;
 /// Converts the internal metrics dictionary produced by <see cref="IMetricsService"/>
 /// into the Prometheus text exposition format (version 0.0.4).
 ///
-/// Counter and gauge metrics are emitted as single time-series entries.
-/// Timer metrics are expanded into four series: _sum, _count, _min_ms, and _max_ms.
+/// Entries are grouped by metric family, so each family has exactly one HELP and one TYPE line
+/// followed by all of its samples, as the exposition format requires. Counter and gauge metrics
+/// contribute one sample per label set. Timer metrics contribute _sum and _count samples to a
+/// summary family, and their minimum and maximum are exposed as separate gauge families
+/// <c>&lt;name&gt;_min_ms</c> and <c>&lt;name&gt;_max_ms</c>.
 /// </summary>
 public sealed class PrometheusFormatter : IPrometheusFormatter
 {
@@ -27,7 +30,12 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
     /// <see cref="IMetricsService"/>.
     /// </param>
     /// <param name="applicationName">The application name to use as the metric name prefix.</param>
-    /// <returns>A Prometheus text exposition document containing the supplied metrics.</returns>
+    /// <returns>
+    /// A Prometheus text exposition document containing the supplied metrics, or an empty string
+    /// when <paramref name="metrics"/> is empty. Entries whose data cannot be read are skipped. A
+    /// sample whose family was already declared with a different TYPE is dropped, because
+    /// Prometheus rejects a second TYPE line for the same metric name.
+    /// </returns>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="metrics"/> is <see langword="null"/>.
     /// </exception>
@@ -35,10 +43,10 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
     {
         ArgumentNullException.ThrowIfNull(metrics);
 
-        var sb = new StringBuilder();
+        var families = new Dictionary<string, MetricFamily>(StringComparer.Ordinal);
         var prefix = SanitizeName(applicationName);
 
-        foreach (var (rawKey, value) in metrics)
+        foreach (var (rawKey, value) in metrics.OrderBy(entry => entry.Key, StringComparer.Ordinal))
         {
             var (baseName, labels) = ParseKey(rawKey);
             var metricName = $"{prefix}_{SanitizeName(baseName)}";
@@ -57,36 +65,75 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
             switch (type)
             {
                 case "counter":
-                    sb.AppendLine($"# HELP {metricName} Counter metric.");
-                    sb.AppendLine($"# TYPE {metricName} counter");
-                    sb.AppendLine($"{metricName}_total{labelStr} {FormatValue(props.GetValueOrDefault("value"))}");
+                    AddSample(families, metricName, "counter", "Counter metric.",
+                        $"{metricName}_total{labelStr} {FormatValue(props.GetValueOrDefault("value"))}");
                     break;
 
                 case "gauge":
-                    sb.AppendLine($"# HELP {metricName} Gauge metric.");
-                    sb.AppendLine($"# TYPE {metricName} gauge");
-                    sb.AppendLine($"{metricName}{labelStr} {FormatValue(props.GetValueOrDefault("value"))}");
+                    AddSample(families, metricName, "gauge", "Gauge metric.",
+                        $"{metricName}{labelStr} {FormatValue(props.GetValueOrDefault("value"))}");
                     break;
 
                 case "timer":
-                    sb.AppendLine($"# HELP {metricName} Timer metric (milliseconds).");
-                    sb.AppendLine($"# TYPE {metricName} summary");
-                    sb.AppendLine($"{metricName}_sum{labelStr} {FormatValue(props.GetValueOrDefault("totalMs"))}");
-                    sb.AppendLine($"{metricName}_count{labelStr} {FormatValue(props.GetValueOrDefault("count"))}");
-                    sb.AppendLine($"{metricName}_min_ms{labelStr} {FormatValue(props.GetValueOrDefault("minMs"))}");
-                    sb.AppendLine($"{metricName}_max_ms{labelStr} {FormatValue(props.GetValueOrDefault("maxMs"))}");
+                    AddSample(families, metricName, "summary", "Timer metric (milliseconds).",
+                        $"{metricName}_sum{labelStr} {FormatValue(props.GetValueOrDefault("totalMs"))}");
+                    AddSample(families, metricName, "summary", "Timer metric (milliseconds).",
+                        $"{metricName}_count{labelStr} {FormatValue(props.GetValueOrDefault("count"))}");
+                    AddSample(families, $"{metricName}_min_ms", "gauge", "Minimum timer duration (milliseconds).",
+                        $"{metricName}_min_ms{labelStr} {FormatValue(props.GetValueOrDefault("minMs"))}");
+                    AddSample(families, $"{metricName}_max_ms", "gauge", "Maximum timer duration (milliseconds).",
+                        $"{metricName}_max_ms{labelStr} {FormatValue(props.GetValueOrDefault("maxMs"))}");
                     break;
 
                 default:
-                    sb.AppendLine($"# TYPE {metricName} untyped");
-                    sb.AppendLine($"{metricName}{labelStr} 0");
+                    AddSample(families, metricName, "untyped", "Untyped metric.",
+                        $"{metricName}{labelStr} 0");
                     break;
+            }
+        }
+
+        var sb = new StringBuilder();
+        foreach (var family in families.Values)
+        {
+            sb.AppendLine($"# HELP {family.Name} {family.Help}");
+            sb.AppendLine($"# TYPE {family.Name} {family.Type}");
+            foreach (var sample in family.Samples)
+            {
+                sb.AppendLine(sample);
             }
 
             sb.AppendLine();
         }
 
         return sb.ToString();
+    }
+
+    private static void AddSample(
+        Dictionary<string, MetricFamily> families,
+        string familyName,
+        string type,
+        string help,
+        string sample)
+    {
+        if (!families.TryGetValue(familyName, out var family))
+        {
+            family = new MetricFamily(familyName, type, help);
+            families[familyName] = family;
+        }
+        else if (family.Type != type)
+        {
+            return;
+        }
+
+        family.Samples.Add(sample);
+    }
+
+    private sealed class MetricFamily(string name, string type, string help)
+    {
+        public string Name { get; } = name;
+        public string Type { get; } = type;
+        public string Help { get; } = help;
+        public List<string> Samples { get; } = [];
     }
 
     private static string SanitizeName(string name)

@@ -124,4 +124,71 @@ public class PrometheusFormatterTests : IPrometheusFormatterTests
         result.Should().Contain(DotnetServiceScaffold.Tests.Infrastructure.Metrics.PrometheusFormatterTestsConstants.MethodGetTag);
         result.Should().Contain(DotnetServiceScaffold.Tests.Infrastructure.Metrics.PrometheusFormatterTestsConstants.Status200Tag);
     }
+
+    /// <summary>
+    /// Verifies that a counter with several label sets is declared with exactly one TYPE line and keeps every sample.
+    /// </summary>
+    [Fact]
+    public void Format_ShouldEmitSingleTypeLine_WhenCounterHasMultipleLabelSets()
+    {
+        // Arrange
+        var metrics = new Dictionary<string, object>
+        {
+            [PrometheusFormatterTestsConstants.WebhookAttempts200Key] = new { type = PrometheusFormatterTestsConstants.CounterType, value = 3.0 },
+            [PrometheusFormatterTestsConstants.WebhookAttempts500Key] = new { type = PrometheusFormatterTestsConstants.CounterType, value = 1.0 }
+        };
+
+        // Act
+        var result = _formatter.Format(metrics, PrometheusFormatterTestsConstants.AppPrefix);
+
+        // Assert
+        result.Split('\n').Count(line => line == PrometheusFormatterTestsConstants.WebhookAttemptsTypeLine).Should().Be(1);
+        result.Should().Contain($"{PrometheusFormatterTestsConstants.WebhookAttemptsFamily}_total{{status_code=\"200\"}} 3");
+        result.Should().Contain($"{PrometheusFormatterTestsConstants.WebhookAttemptsFamily}_total{{status_code=\"500\"}} 1");
+    }
+
+    /// <summary>
+    /// Verifies that a timer emits only _sum and _count samples under its summary TYPE, and that min and max are gauge families.
+    /// </summary>
+    [Fact]
+    public void Format_ShouldEmitOnlySummarySamples_UnderSummaryType_ForTimerMetric()
+    {
+        // Arrange
+        var metrics = new Dictionary<string, object>
+        {
+            [PrometheusFormatterTestsConstants.DbQueryKey] = new { type = PrometheusFormatterTestsConstants.TimerType, totalMs = 500.0, count = 10L, avgMs = 50.0, minMs = 5L, maxMs = 150L }
+        };
+
+        // Act
+        var result = _formatter.Format(metrics, PrometheusFormatterTestsConstants.AppPrefix);
+
+        // Assert
+        var summarySamples = new List<string>();
+        string? currentType = null;
+        foreach (var line in result.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith(PrometheusFormatterTestsConstants.TypeLinePrefix, StringComparison.Ordinal))
+            {
+                currentType = line.Split(' ')[3];
+                continue;
+            }
+
+            if (line.StartsWith(PrometheusFormatterTestsConstants.CommentPrefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (currentType == PrometheusFormatterTestsConstants.SummaryType)
+            {
+                summarySamples.Add(line.Split(['{', ' '])[0]);
+            }
+        }
+
+        summarySamples.Should().HaveCount(2);
+        summarySamples.Should().OnlyContain(name =>
+            name == PrometheusFormatterTestsConstants.DbQueryFamily + PrometheusFormatterTestsConstants.SumSuffix ||
+            name == PrometheusFormatterTestsConstants.DbQueryFamily + PrometheusFormatterTestsConstants.CountSuffix);
+        result.Should().Contain(PrometheusFormatterTestsConstants.MinMsTypeLine);
+        result.Should().Contain($"{PrometheusFormatterTestsConstants.MinMsFamily} 5");
+    }
 }

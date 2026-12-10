@@ -25,4 +25,17 @@ internal static class PrometheusFormatterTestsConstants
     public const string MethodGetTag = "method=\"GET\"";
     public const string Status200Tag = "status=\"200\"";
     public const string SvcPrefix = "svc";
+    public const string WebhookAttemptsKey = "webhook.delivery.attempts";
+    public const string WebhookAttempts200Key = "webhook.delivery.attempts[status_code=200]";
+    public const string WebhookAttempts500Key = "webhook.delivery.attempts[status_code=500]";
+    public const string WebhookAttemptsFamily = "app_webhook_delivery_attempts";
+    public const string WebhookAttemptsTypeLine = "# TYPE app_webhook_delivery_attempts counter";
+    public const string DbQueryFamily = "app_db_query";
+    public const string TypeLinePrefix = "# TYPE ";
+    public const string CommentPrefix = "#";
+    public const string SummaryType = "summary";
+    public const string SumSuffix = "_sum";
+    public const string CountSuffix = "_count";
+    public const string MinMsFamily = "app_db_query_min_ms";
+    public const string MinMsTypeLine = "# TYPE app_db_query_min_ms gauge";
 }
