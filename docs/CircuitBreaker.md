@@ -17,6 +17,8 @@
 
 Transient failures are HTTP 408, HTTP 429, all 5xx responses, network-level `HttpRequestException` instances, and per-attempt timeouts. Each failed attempt counts toward the threshold, including retries within the same request. A successful or non-transient HTTP response resets the consecutive-failure count.
 
+Only idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE, TRACE) are retried. Other methods get a single attempt unless the request sets `ResilienceRequestOptions.AllowRetry` to `true`, which callers should do only when the server deduplicates the request (for example with an idempotency key). Failed single attempts still count toward the threshold.
+
 Retry, delay, and timeout values are read from `IOptionsMonitor<ResilienceOptions>` at the start of each request. The failure threshold and break duration are captured when the singleton `CircuitBreakerState` is constructed, so changing those two values requires recreating the singleton (normally by restarting the application).
 
 ## Circuit-breaker states

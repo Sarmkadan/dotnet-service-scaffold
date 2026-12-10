@@ -14,6 +14,9 @@ namespace DotnetServiceScaffold.Infrastructure.Http;
 /// consistently unavailable.
 /// </summary>
 /// <remarks>
+/// Only idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE, TRACE) are retried, unless the request
+/// sets <see cref="ResilienceRequestOptions.AllowRetry"/>. Failures are recorded by the circuit breaker
+/// whether or not the request is retried.
 /// The current <see cref="ResilienceOptions"/> value is read for each request, allowing
 /// updated resilience settings to be applied without recreating the handler.
 /// </remarks>
@@ -66,11 +69,12 @@ public class ResilientHttpMessageHandler : DelegatingHandler
 
         var options = _optionsMonitor.CurrentValue;
         var circuitBreaker = _circuitBreakers.GetFor(request.RequestUri);
+        var maxRetries = IsRetryAllowed(request) ? options.RetryCount : 0;
         var attempt = 0;
         Exception? lastException = null;
         HttpResponseMessage? lastResponse = null;
 
-        while (attempt <= options.RetryCount)
+        while (attempt <= maxRetries)
         {
             attempt++;
 
@@ -86,7 +90,7 @@ public class ResilientHttpMessageHandler : DelegatingHandler
 
             try
             {
-                var cloned = await CloneRequestAsync(request).ConfigureAwait(false);
+                using var cloned = await CloneRequestAsync(request).ConfigureAwait(false);
                 var response = await base.SendAsync(cloned, linkedCts.Token).ConfigureAwait(false);
 
                 if (IsTransientStatusCode(response.StatusCode))
@@ -96,7 +100,7 @@ public class ResilientHttpMessageHandler : DelegatingHandler
                     lastResponse?.Dispose();
                     lastResponse = response;
 
-                    if (attempt > options.RetryCount)
+                    if (attempt > maxRetries)
                         return response;
 
                     await DelayBeforeRetryAsync(options, attempt, cancellationToken).ConfigureAwait(false);
@@ -115,7 +119,7 @@ public class ResilientHttpMessageHandler : DelegatingHandler
                 lastException = new TimeoutException(
                     $"Attempt {attempt} to {request.RequestUri} exceeded the per-attempt timeout of {options.PerAttemptTimeoutSeconds}s.");
 
-                if (attempt > options.RetryCount)
+                if (attempt > maxRetries)
                     break;
 
                 _logger.LogWarning(
@@ -130,7 +134,7 @@ public class ResilientHttpMessageHandler : DelegatingHandler
                 verdictRecorded = true;
                 lastException = ex;
 
-                if (attempt > options.RetryCount)
+                if (attempt > maxRetries)
                     break;
 
                 _logger.LogWarning(
@@ -155,6 +159,23 @@ public class ResilientHttpMessageHandler : DelegatingHandler
         throw new HttpRequestException(
             $"Request to {request.RequestUri} failed after {attempt} attempt(s).",
             lastException);
+    }
+
+    /// <summary>
+    /// Determines whether a request may be retried: its method is idempotent, or the caller opted in
+    /// through <see cref="ResilienceRequestOptions.AllowRetry"/>.
+    /// </summary>
+    private static bool IsRetryAllowed(HttpRequestMessage request)
+    {
+        if (request.Options.TryGetValue(ResilienceRequestOptions.AllowRetry, out var allowRetry) && allowRetry)
+            return true;
+
+        return request.Method == HttpMethod.Get
+            || request.Method == HttpMethod.Head
+            || request.Method == HttpMethod.Options
+            || request.Method == HttpMethod.Put
+            || request.Method == HttpMethod.Delete
+            || request.Method == HttpMethod.Trace;
     }
 
     /// <summary>
