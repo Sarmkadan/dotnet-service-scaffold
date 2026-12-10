@@ -677,6 +677,77 @@ public class InMemoryCacheServiceTests : IDisposable, IInMemoryCacheServiceTests
         _loggerMock.Object.LogInformation("Completed non-expiring cache test for {CacheKey}", InMemoryCacheServiceTestsConstants.NoExpiryKey);
     }
 
+    /// <summary>
+    /// Tests that concurrent misses on the same key share a single factory invocation.
+    /// </summary>
+    [Fact]
+    public async Task GetOrSetAsync_ConcurrentMisses_InvokesFactoryOnce()
+    {
+        // Arrange
+        var factoryCallCount = 0;
+        Func<Task<string>> factory = async () =>
+        {
+            Interlocked.Increment(ref factoryCallCount);
+            await Task.Delay(InMemoryCacheServiceTestsConstants.StampedeFactoryDelayMs);
+            return InMemoryCacheServiceTestsConstants.ComputedValue;
+        };
+
+        // Act
+        var callers = Enumerable.Range(0, InMemoryCacheServiceTestsConstants.StampedeCallerCount)
+            .Select(_ => Task.Run(async () => await _cache.GetOrSetAsync(InMemoryCacheServiceTestsConstants.StampedeKey, factory)))
+            .ToArray();
+        var results = await Task.WhenAll(callers);
+
+        // Assert
+        results.Should().HaveCount(InMemoryCacheServiceTestsConstants.StampedeCallerCount);
+        results.Should().OnlyContain(r => r == InMemoryCacheServiceTestsConstants.ComputedValue);
+        factoryCallCount.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Tests that a faulted factory is not cached, so the next call runs the factory again.
+    /// </summary>
+    [Fact]
+    public async Task GetOrSetAsync_FactoryFaulted_RetriesOnNextCall()
+    {
+        // Arrange
+        var factoryCallCount = 0;
+        Func<Task<string>> failingFactory = () =>
+        {
+            factoryCallCount++;
+            return Task.FromException<string>(new InvalidOperationException("Factory failed"));
+        };
+
+        // Act
+        Func<Task> firstCall = async () => await _cache.GetOrSetAsync(InMemoryCacheServiceTestsConstants.FaultedFactoryKey, failingFactory);
+        await firstCall.Should().ThrowAsync<InvalidOperationException>();
+
+        var result = await _cache.GetOrSetAsync(
+            InMemoryCacheServiceTestsConstants.FaultedFactoryKey,
+            () =>
+            {
+                factoryCallCount++;
+                return Task.FromResult(InMemoryCacheServiceTestsConstants.ComputedValue);
+            });
+
+        // Assert
+        result.Should().Be(InMemoryCacheServiceTestsConstants.ComputedValue);
+        factoryCallCount.Should().Be(2);
+    }
+
+    /// <summary>
+    /// Tests that RemoveByPatternAsync surfaces an invalid regular expression to the caller.
+    /// </summary>
+    [Fact]
+    public void RemoveByPatternAsync_InvalidPattern_ThrowsArgumentException()
+    {
+        // Arrange
+        Action act = () => _cache.RemoveByPatternAsync(InMemoryCacheServiceTestsConstants.InvalidPattern);
+
+        // Act & Assert
+        act.Should().Throw<ArgumentException>();
+    }
+
     private class TestCacheObject
     {
         public int Id { get; set; }

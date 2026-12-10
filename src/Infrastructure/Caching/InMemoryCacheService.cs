@@ -20,6 +20,7 @@ namespace DotnetServiceScaffold.Infrastructure.Caching;
 public class InMemoryCacheService : ICacheService, IDisposable, IInMemoryCacheService
 {
     private readonly ConcurrentDictionary<string, CacheEntry> _cache;
+    private readonly ConcurrentDictionary<string, Task> _inFlight = new();
     private readonly ILogger<InMemoryCacheService> _logger;
     private readonly Timer? _cleanupTimer;
 
@@ -158,7 +159,10 @@ public class InMemoryCacheService : ICacheService, IDisposable, IInMemoryCacheSe
 
     /// <summary>
     /// Gets a value from cache or sets it using the factory if not found.
-    /// Returns synchronously on a cache hit; invokes the factory asynchronously on a miss.
+    /// Returns synchronously on a cache hit. On a miss, concurrent callers for the same key share a single
+    /// factory invocation; a factory that throws is not cached, and its exception is rethrown to every
+    /// caller waiting on that run. Canceling <paramref name="cancellationToken"/> stops only the caller's
+    /// wait, not the factory, which continues for other callers.
     /// </summary>
     /// <typeparam name="T">The reference type of the cached value.</typeparam>
     /// <param name="key">The key of the cached value.</param>
@@ -168,6 +172,7 @@ public class InMemoryCacheService : ICacheService, IDisposable, IInMemoryCacheSe
     /// <returns>The cached or created value, or <see langword="null"/> if the factory returns <see langword="null"/>.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="key"/> is <see langword="null"/> or empty.</exception>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="factory"/> is <see langword="null"/>.</exception>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled before the value is available.</exception>
     public async ValueTask<T?> GetOrSetAsync<T>(string key, Func<Task<T>> factory, TimeSpan? expiration = null, CancellationToken cancellationToken = default) where T : class
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
@@ -182,18 +187,59 @@ public class InMemoryCacheService : ICacheService, IDisposable, IInMemoryCacheSe
         }
 
         _logger.LogInformation(InMemoryCacheServiceConstants.GetOrSetCacheMissLogMessage, key);
-        var value = await factory();
-        if (value is not null)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var pending = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inFlight = _inFlight.GetOrAdd(key, pending.Task);
+        if (ReferenceEquals(inFlight, pending.Task))
         {
-            await SetAsync(key, value, expiration, cancellationToken);
-            _logger.LogInformation(InMemoryCacheServiceConstants.GetOrSetValueSetLogMessage, key);
-        }
-        else
-        {
-            _logger.LogWarning(InMemoryCacheServiceConstants.GetOrSetFactoryReturnedNullLogMessage, key);
+            _ = CompleteFactoryAsync(key, factory, expiration, pending);
         }
 
-        return value;
+        // The caller's token only cancels this caller's wait; the shared factory keeps running for the others.
+        return await ((Task<T?>)inFlight).WaitAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs the factory for a key that has no in-flight entry, stores a non-null result, and completes
+    /// <paramref name="pending"/>. The in-flight entry is removed before completion so that a failure
+    /// is never cached and the next call starts a fresh factory run.
+    /// </summary>
+    private async Task CompleteFactoryAsync<T>(string key, Func<Task<T>> factory, TimeSpan? expiration, TaskCompletionSource<T?> pending) where T : class
+    {
+        var entry = new KeyValuePair<string, Task>(key, pending.Task);
+        T? value;
+        try
+        {
+            // A previous in-flight run may have stored the value between this caller's miss and its registration.
+            var alreadyCached = await GetAsync<T>(key);
+            if (alreadyCached is not null)
+            {
+                _inFlight.TryRemove(entry);
+                pending.SetResult(alreadyCached);
+                return;
+            }
+
+            value = await factory();
+            if (value is not null)
+            {
+                await SetAsync(key, value, expiration);
+                _logger.LogInformation(InMemoryCacheServiceConstants.GetOrSetValueSetLogMessage, key);
+            }
+            else
+            {
+                _logger.LogWarning(InMemoryCacheServiceConstants.GetOrSetFactoryReturnedNullLogMessage, key);
+            }
+        }
+        catch (Exception ex)
+        {
+            _inFlight.TryRemove(entry);
+            pending.SetException(ex);
+            return;
+        }
+
+        _inFlight.TryRemove(entry);
+        pending.SetResult(value);
     }
 
     /// <summary>
@@ -202,25 +248,19 @@ public class InMemoryCacheService : ICacheService, IDisposable, IInMemoryCacheSe
     /// <param name="pattern">The regular expression used to match cache keys.</param>
     /// <param name="cancellationToken">The token associated with the operation.</param>
     /// <returns>A value task that represents the completed operation.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="pattern"/> is <see langword="null"/> or empty.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="pattern"/> is <see langword="null"/> or empty, or is not a valid regular expression.</exception>
+    /// <exception cref="RegexMatchTimeoutException">Thrown when matching a cache key against <paramref name="pattern"/> exceeds the configured timeout. No entries are removed in that case.</exception>
     public ValueTask RemoveByPatternAsync(string pattern, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(pattern);
 
-        try
-        {
-            var regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(InMemoryCacheServiceConstants.RegexTimeoutSeconds));
-            var keysToRemove = _cache.Keys.Where(k => regex.IsMatch(k)).ToList();
+        var regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(InMemoryCacheServiceConstants.RegexTimeoutSeconds));
+        var keysToRemove = _cache.Keys.Where(k => regex.IsMatch(k)).ToList();
 
-            foreach (var key in keysToRemove)
-                _cache.TryRemove(key, out _);
+        foreach (var key in keysToRemove)
+            _cache.TryRemove(key, out _);
 
-            _logger.LogDebug(InMemoryCacheServiceConstants.RemovedMatchingCacheEntriesLogMessage, keysToRemove.Count, pattern);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, InMemoryCacheServiceConstants.RemoveByPatternErrorLogMessage, pattern);
-        }
+        _logger.LogDebug(InMemoryCacheServiceConstants.RemovedMatchingCacheEntriesLogMessage, keysToRemove.Count, pattern);
 
         return ValueTask.CompletedTask;
     }

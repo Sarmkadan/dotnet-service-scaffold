@@ -18,6 +18,9 @@ internal static class InMemoryCacheServiceTestsConstants
     public const string ComplexObjectKey = "complex-object-key";
     public const string NullValueKey = "null-value-key";
     public const string NoExpiryKey = "no-expiry-key";
+    public const string StampedeKey = "stampede-key";
+    public const string FaultedFactoryKey = "faulted-factory-key";
+    public const string InvalidPatternKey = "invalid-pattern-key";
 
     // Common test values
     public const string TestValue = "test-value";
@@ -66,6 +69,9 @@ internal static class InMemoryCacheServiceTestsConstants
     public const int ConcurrentThreadCount = 10;
     public const int ConcurrentOperationsPerThread = 100;
     public const int RemovedPatternEntryCount = 3;
+    public const int StampedeCallerCount = 20;
+    public const int StampedeFactoryDelayMs = 50;
+    public const string InvalidPattern = "user:[";
 
     // Complex object test data
     public const int ComplexObjectId = 1;

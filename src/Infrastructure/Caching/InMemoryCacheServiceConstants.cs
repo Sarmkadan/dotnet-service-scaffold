@@ -26,7 +26,6 @@ internal static class InMemoryCacheServiceConstants
     public const string GetOrSetValueSetLogMessage = "Value set for key {Key} in GetOrSetAsync";
     public const string GetOrSetFactoryReturnedNullLogMessage = "Factory returned null for key {Key} in GetOrSetAsync";
     public const string RemovedMatchingCacheEntriesLogMessage = "Removed {Count} cache entries matching pattern {Pattern}";
-    public const string RemoveByPatternErrorLogMessage = "Error removing cache entries by pattern {Pattern}";
     public const string ClearedCacheLogMessage = "Cleared cache ({Count} entries removed)";
     public const string CleanedUpExpiredEntriesLogMessage = "Cleaned up {Count} expired cache entries";
     public const string CacheServiceDisplayFormat = "InMemoryCacheService {{ CacheCount = {0} }}";
