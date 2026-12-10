@@ -19,4 +19,5 @@ internal static class RateLimitingMiddlewareConstants
     public const int StatusCodeTooManyRequests = 429;
     public const int One = 1;
     public const int SecondsPerMinute = 60;
+    public const int IdleBucketSweepInterval = 1024;
 }

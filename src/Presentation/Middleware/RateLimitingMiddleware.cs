@@ -19,8 +19,9 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
     private readonly RequestDelegate _next;
     private readonly RateLimitOptions _options;
     private readonly ILogger<RateLimitingMiddleware> _logger;
-    private static readonly ConcurrentDictionary<string, TokenBucketState> _buckets = new();
+    private readonly ConcurrentDictionary<string, TokenBucketState> _buckets = new();
     private readonly TimeProvider _timeProvider;
+    private long _requestCount;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RateLimitingMiddleware"/> class.
@@ -82,6 +83,11 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
 
             _logger.LogInformation("Checking rate limit for client {ClientId} with limit {Limit} per minute", clientId, limit);
 
+            if (Interlocked.Increment(ref _requestCount) % RateLimitingMiddlewareConstants.IdleBucketSweepInterval == 0)
+            {
+                EvictIdleBuckets();
+            }
+
             var bucket = _buckets.GetOrAdd(clientId, _ => new TokenBucketState(limit, _timeProvider));
             bucket.SetCapacity(limit);
 
@@ -118,6 +124,27 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
     }
 
     /// <summary>
+    /// Number of tracked buckets, for tests.
+    /// </summary>
+    internal int TrackedBucketCount => _buckets.Count;
+
+    /// <summary>
+    /// Removes buckets that are full again. A client whose bucket was removed gets a new full bucket on its
+    /// next request, which is what the removed bucket would have allowed, so eviction does not change limits.
+    /// </summary>
+    internal void EvictIdleBuckets()
+    {
+        var now = _timeProvider.GetUtcNow();
+        foreach (var entry in _buckets)
+        {
+            if (entry.Value.IsFullAt(now))
+            {
+                _buckets.TryRemove(entry);
+            }
+        }
+    }
+
+    /// <summary>
     /// Extracts the client identifier from the request. Uses user ID if authenticated,
     /// otherwise uses IP address. This allows per-user rate limiting for API clients.
     /// </summary>
@@ -139,6 +166,7 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
     private sealed class TokenBucketState
     {
         private readonly TimeProvider _timeProvider;
+        private readonly object _sync = new();
 
         public double Tokens { get; set; }
         public DateTimeOffset LastRefillTime { get; set; }
@@ -166,7 +194,7 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
         /// <param name="capacity">The limit in requests per minute.</param>
         public void SetCapacity(int capacity)
         {
-            lock (this)
+            lock (_sync)
             {
                 if (Capacity == capacity)
                     return;
@@ -179,11 +207,28 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
         }
 
         /// <summary>
+        /// Reports whether the bucket would hold its full capacity at <paramref name="now"/> if no further requests arrived.
+        /// </summary>
+        /// <param name="now">The time to evaluate the bucket at.</param>
+        /// <returns><see langword="true"/> when the bucket is full or has no refill rate; otherwise <see langword="false"/>.</returns>
+        public bool IsFullAt(DateTimeOffset now)
+        {
+            lock (_sync)
+            {
+                if (RefillRatePerSecond <= 0)
+                    return true;
+
+                var secondsToFull = (Capacity - Tokens) / RefillRatePerSecond;
+                return (now - LastRefillTime).TotalSeconds >= secondsToFull;
+            }
+        }
+
+        /// <summary>
         /// Atomically checks if a request is allowed and decrements tokens if available.
         /// </summary>
         public bool TryTakeToken()
         {
-            lock (this)
+            lock (_sync)
             {
                 RefillTokens();
                 if (Tokens >= 1)
@@ -200,7 +245,7 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
         /// </summary>
         public int GetRemainingTokens()
         {
-            lock (this)
+            lock (_sync)
             {
                 RefillTokens();
                 return (int)Math.Floor(Tokens);
@@ -212,7 +257,7 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
         /// </summary>
         public int GetRetryAfterSeconds()
         {
-            lock (this)
+            lock (_sync)
             {
                 if (Tokens >= 1)
                     return 0;

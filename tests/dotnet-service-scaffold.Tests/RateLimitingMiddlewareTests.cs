@@ -75,7 +75,7 @@ public class RateLimitingMiddlewareTests
         // Arrange
         var context = new DefaultHttpContext();
         context.Request.Path = "/api/test";
-        // Unique client per test: the token buckets are static and shared across tests.
+        // Unique client per test, so the test does not depend on other clients' buckets.
         context.Connection.RemoteIpAddress = new System.Net.IPAddress(Guid.NewGuid().ToByteArray()[..4]);
         var options = new RateLimitOptions { AnonymousRequestsPerMinute = 1 };
         RequestDelegate next = _ =>
@@ -254,16 +254,17 @@ public class RateLimitingMiddlewareTests
         // Arrange
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
         var ip = RandomIp();
-        var strict = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 1 }, _logger, timeProvider);
-        await strict.InvokeAsync(CreateAnonymousContext(ip));
+        var options = new RateLimitOptions { AnonymousRequestsPerMinute = 1 };
+        var middleware = new RateLimitingMiddleware(_next, options, _logger, timeProvider);
+        await middleware.InvokeAsync(CreateAnonymousContext(ip));
         var blocked = CreateAnonymousContext(ip);
-        await strict.InvokeAsync(blocked);
+        await middleware.InvokeAsync(blocked);
         Assert.Equal(429, blocked.Response.StatusCode);
 
         // Act - same client now has a 60/min limit, so the empty bucket refills at 1 token/s
-        var relaxed = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 60 }, _logger, timeProvider);
+        options.AnonymousRequestsPerMinute = 60;
         var stillEmpty = CreateAnonymousContext(ip);
-        await relaxed.InvokeAsync(stillEmpty);
+        await middleware.InvokeAsync(stillEmpty);
 
         // Assert - no time has passed yet, so the request is rejected with the new limit's retry delay
         Assert.Equal(429, stillEmpty.Response.StatusCode);
@@ -272,17 +273,95 @@ public class RateLimitingMiddlewareTests
         // Act - one second later the request is allowed
         timeProvider.Advance(TimeSpan.FromSeconds(1));
         var context = CreateAnonymousContext(ip);
-        await relaxed.InvokeAsync(context);
+        await middleware.InvokeAsync(context);
 
         // Assert
         Assert.Equal(200, context.Response.StatusCode);
         Assert.Equal("60", context.Response.Headers["X-RateLimit-Limit"]);
     }
 
+    [Fact]
+    public async Task InvokeAsync_EvictsIdleBucket_OnlyAfterBucketIsFullAgain()
+    {
+        // Arrange
+        var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var middleware = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 60 }, _logger, timeProvider);
+        var ip = RandomIp();
+        for (int i = 0; i < 60; i++)
+        {
+            await middleware.InvokeAsync(CreateAnonymousContext(ip));
+        }
+        Assert.Equal(1, middleware.TrackedBucketCount);
+
+        // Act - 59 seconds later the bucket has 59 tokens, one short of full
+        timeProvider.Advance(TimeSpan.FromSeconds(59));
+        middleware.EvictIdleBuckets();
+
+        // Assert
+        Assert.Equal(1, middleware.TrackedBucketCount);
+
+        // Act - the 60th second completes the refill and the idle bucket is evicted
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        middleware.EvictIdleBuckets();
+
+        // Assert - the client starts again with a full bucket
+        Assert.Equal(0, middleware.TrackedBucketCount);
+        var context = CreateAnonymousContext(ip);
+        await middleware.InvokeAsync(context);
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal("59", context.Response.Headers["X-RateLimit-Remaining"]);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_SweepsIdleBuckets_OnEveryIdleBucketSweepInterval()
+    {
+        // Arrange
+        var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var middleware = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 60 }, _logger, timeProvider);
+        await middleware.InvokeAsync(CreateAnonymousContext(IpForIndex(0)));
+        timeProvider.Advance(TimeSpan.FromMinutes(1));
+
+        // Act - the remaining requests come from new clients and make up one sweep interval
+        for (int i = 1; i < RateLimitingMiddlewareConstants.IdleBucketSweepInterval; i++)
+        {
+            await middleware.InvokeAsync(CreateAnonymousContext(IpForIndex(i)));
+        }
+
+        // Assert - the sweep on the last request removed the idle client, and kept the new ones
+        Assert.Equal(RateLimitingMiddlewareConstants.IdleBucketSweepInterval - 1, middleware.TrackedBucketCount);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_DoesNotShareBuckets_BetweenMiddlewareInstances()
+    {
+        // Arrange
+        var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var ip = RandomIp();
+        var options = new RateLimitOptions { AnonymousRequestsPerMinute = 1 };
+        var first = new RateLimitingMiddleware(_next, options, _logger, timeProvider);
+        var second = new RateLimitingMiddleware(_next, options, _logger, timeProvider);
+        await first.InvokeAsync(CreateAnonymousContext(ip));
+
+        // Act
+        var exhausted = CreateAnonymousContext(ip);
+        await first.InvokeAsync(exhausted);
+        var independent = CreateAnonymousContext(ip);
+        await second.InvokeAsync(independent);
+
+        // Assert
+        Assert.Equal(429, exhausted.Response.StatusCode);
+        Assert.Equal(200, independent.Response.StatusCode);
+    }
+
     private static System.Net.IPAddress RandomIp()
     {
-        // Unique client per test: the token buckets are static and shared across tests.
+        // Unique client per test, so the test does not depend on other clients' buckets.
         return new System.Net.IPAddress(Guid.NewGuid().ToByteArray()[..4]);
+    }
+
+    private static System.Net.IPAddress IpForIndex(int index)
+    {
+        return new System.Net.IPAddress(new byte[] { 10, 0, (byte)(index >> 8), (byte)index });
     }
 
     private static DefaultHttpContext CreateAnonymousContext(System.Net.IPAddress ip)
