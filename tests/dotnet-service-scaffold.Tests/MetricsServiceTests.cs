@@ -310,6 +310,51 @@ public class MetricsServiceTests
     }
 
     [Fact]
+    public void IncrementCounter_WithSameTagsInDifferentOrder_UpdatesOneSeries()
+    {
+        // Arrange
+        var first = new Dictionary<string, string> { ["method"] = "GET", ["status"] = "200" };
+        var second = new Dictionary<string, string> { ["status"] = "200", ["method"] = "GET" };
+
+        // Act
+        _sut.IncrementCounter("http_requests", 1, first);
+        _sut.IncrementCounter("http_requests", 2, second);
+
+        // Assert
+        var metric = Assert.Single(GetMetricsInternal()).Value;
+        Assert.Equal(3, metric.Value);
+    }
+
+    [Fact]
+    public void IncrementCounter_WithDelimitersInTagValues_KeepsSeriesDistinct()
+    {
+        // Arrange
+        var joined = new Dictionary<string, string> { ["a"] = "x,b=y" };
+        var split = new Dictionary<string, string> { ["a"] = "x", ["b"] = "y" };
+
+        // Act
+        _sut.IncrementCounter("http_requests", 1, joined);
+        _sut.IncrementCounter("http_requests", 1, split);
+
+        // Assert
+        Assert.Equal(2, GetMetricsInternal().Count);
+    }
+
+    [Fact]
+    public async Task GetMetricsAsync_WithDelimitersInTagValue_FormatsEscapedPrometheusLabel()
+    {
+        // Arrange
+        _sut.IncrementCounter("http_requests", 1, new Dictionary<string, string> { ["path"] = "a,b=c]" });
+
+        // Act
+        var metrics = await _sut.GetMetricsAsync();
+        var exposition = new PrometheusFormatter().Format(metrics, "app");
+
+        // Assert
+        Assert.Contains("app_http_requests_total{path=\"a,b=c]\"} 1", exposition);
+    }
+
+    [Fact]
     public async Task GetMetricsAsync_WithNoMetrics_ReturnsEmptyDictionary()
     {
         // Act

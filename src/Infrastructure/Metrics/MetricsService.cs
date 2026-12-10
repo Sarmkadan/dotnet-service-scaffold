@@ -7,6 +7,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Diagnostics;
+using System.Text;
 using Serilog;
 
 namespace DotnetServiceScaffold.Infrastructure.Metrics;
@@ -63,9 +64,10 @@ public class MetricsService : IMetricsService
         _logger.LogInformation("Starting IncrementCounter for metric {MetricName} with value {Value}", metricName, value);
 
         var key = BuildMetricKey(metricName, tags);
+        var tagSet = CopyTags(tags);
 
         _metrics.AddOrUpdate(key,
-            new MetricValue { Type = MetricType.Counter, Value = value },
+            new MetricValue { Name = metricName, Tags = tagSet, Type = MetricType.Counter, Value = value },
             (_, existing) =>
             {
                 lock (existing.SyncRoot)
@@ -93,10 +95,11 @@ public class MetricsService : IMetricsService
         _logger.LogInformation("Starting RecordGauge for metric {MetricName} with value {Value}", metricName, value);
 
         var key = BuildMetricKey(metricName, tags);
+        var tagSet = CopyTags(tags);
 
         _metrics.AddOrUpdate(key,
-            new MetricValue { Type = MetricType.Gauge, Value = value },
-            (_, _) => new MetricValue { Type = MetricType.Gauge, Value = value });
+            new MetricValue { Name = metricName, Tags = tagSet, Type = MetricType.Gauge, Value = value },
+            (_, _) => new MetricValue { Name = metricName, Tags = tagSet, Type = MetricType.Gauge, Value = value });
 
         _logger.LogDebug("Gauge metric {MetricName} set to {Value}", metricName, value);
         _logger.LogInformation("Finished RecordGauge for metric {MetricName}", metricName);
@@ -118,9 +121,10 @@ public class MetricsService : IMetricsService
         _logger.LogInformation("Starting RecordTiming for metric {MetricName} with elapsed {ElapsedMs}ms", metricName, elapsedMs);
 
         var key = BuildMetricKey(metricName, tags);
+        var tagSet = CopyTags(tags);
 
         _metrics.AddOrUpdate(key,
-            new MetricValue { Type = MetricType.Timer, Value = elapsedMs, Count = 1, Min = elapsedMs, Max = elapsedMs },
+            new MetricValue { Name = metricName, Tags = tagSet, Type = MetricType.Timer, Value = elapsedMs, Count = 1, Min = elapsedMs, Max = elapsedMs },
             (_, existing) =>
             {
                 lock (existing.SyncRoot)
@@ -189,9 +193,10 @@ public class MetricsService : IMetricsService
         _logger.LogInformation("Starting RecordHistogram for metric {MetricName} with value {Value} and {BucketCount} buckets", metricName, value, buckets.Length);
 
         var key = BuildMetricKey(metricName, tags);
+        var tagSet = CopyTags(tags);
 
         _metrics.AddOrUpdate(key,
-            new MetricValue { Type = MetricType.Histogram, Value = value, Buckets = buckets, Count = 1 },
+            new MetricValue { Name = metricName, Tags = tagSet, Type = MetricType.Histogram, Value = value, Buckets = buckets, Count = 1 },
             (_, existing) =>
             {
                 lock (existing.SyncRoot)
@@ -238,6 +243,8 @@ public class MetricsService : IMetricsService
                     MetricType.Timer => new
                     {
                         type = typeName,
+                        name = metric.Name,
+                        tags = metric.Tags,
                         totalMs = metric.Value,
                         count = metric.Count,
                         avgMs = metric.Count > 0 ? metric.Value / metric.Count : 0,
@@ -247,12 +254,14 @@ public class MetricsService : IMetricsService
                     MetricType.Histogram when metric.Buckets != null && metric.BucketCounts != null => new
                     {
                         type = typeName,
+                        name = metric.Name,
+                        tags = metric.Tags,
                         sum = metric.BucketSum ?? metric.Value,
                         count = metric.Count,
                         buckets = metric.Buckets,
                         bucketCounts = metric.BucketCounts
                     },
-                    _ => new { type = typeName, value = metric.Value }
+                    _ => new { type = typeName, name = metric.Name, tags = metric.Tags, value = metric.Value }
                 };
             }
 
@@ -280,43 +289,52 @@ public class MetricsService : IMetricsService
     }
 
     /// <summary>
-    /// Builds a unique key for a metric including tags.
-    /// Uses string.Create to compute the final string in one allocation — no LINQ,
-    /// no intermediate arrays, no string.Join overhead.
+    /// Builds the registry key for a series: the metric name followed by its tags sorted by key
+    /// (ordinal), as <c>name[k1=v1,k2=v2]</c>. Sorting makes the same tag set produce the same key
+    /// regardless of insertion order. The name, keys and values are escaped with a backslash before
+    /// the <c>\ [ ] , =</c> delimiters, so distinct series never share a key. The key is only an
+    /// identity; the name and tags are also stored separately on <see cref="MetricValue"/>.
     /// </summary>
     private static string BuildMetricKey(string metricName, IDictionary<string, string>? tags)
     {
+        var sb = new StringBuilder(metricName.Length + 2);
+        AppendEscaped(sb, metricName);
+
         if (tags is null || tags.Count == 0)
-            return metricName;
+            return sb.ToString();
 
-        // Pre-calculate the exact output length to avoid any buffer resizing.
-        int len = metricName.Length + 2; // '[' + ']'
-        int idx = 0;
-        foreach (var kvp in tags)
+        var entries = new KeyValuePair<string, string>[tags.Count];
+        tags.CopyTo(entries, 0);
+        Array.Sort(entries, static (a, b) => string.CompareOrdinal(a.Key, b.Key));
+
+        sb.Append('[');
+        for (var i = 0; i < entries.Length; i++)
         {
-            if (idx++ > 0) len++; // ',' separator
-            len += kvp.Key.Length + 1 + kvp.Value.Length; // "key=value"
+            if (i > 0) sb.Append(',');
+            AppendEscaped(sb, entries[i].Key);
+            sb.Append('=');
+            AppendEscaped(sb, entries[i].Value);
         }
+        sb.Append(']');
 
-        return string.Create(len, (metricName, tags), static (span, state) =>
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Copies the tags into a new dictionary so the stored series is not affected by later changes
+    /// to the caller's dictionary. Returns an empty dictionary when no tags are supplied.
+    /// </summary>
+    private static Dictionary<string, string> CopyTags(IDictionary<string, string>? tags) =>
+        tags is null ? new Dictionary<string, string>() : new Dictionary<string, string>(tags, StringComparer.Ordinal);
+
+    private static void AppendEscaped(StringBuilder sb, string value)
+    {
+        foreach (var c in value)
         {
-            var (name, t) = state;
-            name.AsSpan().CopyTo(span);
-            int pos = name.Length;
-            span[pos++] = '[';
-            bool first = true;
-            foreach (var kvp in t)
-            {
-                if (!first) span[pos++] = ',';
-                first = false;
-                kvp.Key.AsSpan().CopyTo(span.Slice(pos));
-                pos += kvp.Key.Length;
-                span[pos++] = '=';
-                kvp.Value.AsSpan().CopyTo(span.Slice(pos));
-                pos += kvp.Value.Length;
-            }
-            span[pos] = ']';
-        });
+            if (c is '\\' or '[' or ']' or ',' or '=')
+                sb.Append('\\');
+            sb.Append(c);
+        }
     }
 }
 
@@ -325,6 +343,16 @@ public class MetricsService : IMetricsService
 /// </summary>
 public class MetricValue
 {
+    /// <summary>
+    /// The metric name without tags, exactly as passed to the recording method.
+    /// </summary>
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The tags that identify this series. Empty when the series is untagged.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Tags { get; set; } = new Dictionary<string, string>();
+
     public MetricType Type { get; set; }
     public double Value { get; set; }
     public long Count { get; set; }

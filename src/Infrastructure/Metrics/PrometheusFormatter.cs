@@ -48,17 +48,17 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
 
         foreach (var (rawKey, value) in metrics.OrderBy(entry => entry.Key, StringComparer.Ordinal))
         {
-            var (baseName, labels) = ParseKey(rawKey);
-            var metricName = $"{prefix}_{SanitizeName(baseName)}";
-            var labelStr = labels.Count > 0
-                ? "{" + string.Join(",", labels.Select(label => $"{SanitizeName(label.Key)}=\"{EscapeLabel(label.Value)}\"")) + "}"
-                : string.Empty;
-
             var props = ToDictionary(value);
             if (props is null)
             {
                 continue;
             }
+
+            var (baseName, labels) = ReadSeriesIdentity(rawKey, props);
+            var metricName = $"{prefix}_{SanitizeName(baseName)}";
+            var labelStr = labels.Count > 0
+                ? "{" + string.Join(",", labels.Select(label => $"{SanitizeName(label.Key)}=\"{EscapeLabel(label.Value)}\"")) + "}"
+                : string.Empty;
 
             var type = props.GetValueOrDefault("type")?.ToString() ?? "gauge";
 
@@ -168,6 +168,42 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
                 parsed.ToString("G", CultureInfo.InvariantCulture),
             _ => Convert.ToDouble(value, CultureInfo.InvariantCulture).ToString("G", CultureInfo.InvariantCulture)
         };
+
+    /// <summary>
+    /// Uses the structured <c>name</c> and <c>tags</c> that <see cref="IMetricsService"/> exposes, so label
+    /// values are taken as-is. Falls back to parsing the key only for entries without them.
+    /// </summary>
+    private static (string BaseName, Dictionary<string, string> Labels) ReadSeriesIdentity(
+        string key,
+        Dictionary<string, object?> props)
+    {
+        if (props.GetValueOrDefault("name")?.ToString() is { } name &&
+            TryReadTags(props.GetValueOrDefault("tags"), out var tags))
+        {
+            return (name, tags);
+        }
+
+        return ParseKey(key);
+    }
+
+    private static bool TryReadTags(object? raw, out Dictionary<string, string> tags)
+    {
+        switch (raw)
+        {
+            case IReadOnlyDictionary<string, string> dictionary:
+                tags = new Dictionary<string, string>(dictionary, StringComparer.Ordinal);
+                return true;
+
+            case JsonElement { ValueKind: JsonValueKind.Object } json:
+                tags = json.EnumerateObject()
+                    .ToDictionary(property => property.Name, property => property.Value.ToString(), StringComparer.Ordinal);
+                return true;
+
+            default:
+                tags = [];
+                return false;
+        }
+    }
 
     private static (string BaseName, Dictionary<string, string> Labels) ParseKey(string key)
     {
