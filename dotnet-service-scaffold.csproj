@@ -63,4 +63,9 @@
     <None Include="README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Lets the test project construct RateLimitingMiddleware with a fake TimeProvider. -->
+    <InternalsVisibleTo Include="dotnet-service-scaffold.Tests" />
+  </ItemGroup>
+
 </Project>

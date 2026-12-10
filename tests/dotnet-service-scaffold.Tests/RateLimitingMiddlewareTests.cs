@@ -216,6 +216,100 @@ public class RateLimitingMiddlewareTests
         Assert.Equal("ip:192.168.1.1", identifier);
     }
 
+    [Fact]
+    public async Task InvokeAsync_AllowsExactlyOneMoreRequest_AfterOneSecond_WhenLimitIs60PerMinute()
+    {
+        // Arrange
+        var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var ip = RandomIp();
+        var middleware = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 60 }, _logger, timeProvider);
+        for (int i = 0; i < 60; i++)
+        {
+            await middleware.InvokeAsync(CreateAnonymousContext(ip));
+        }
+
+        // Act - burst is spent
+        var rejected = CreateAnonymousContext(ip);
+        await middleware.InvokeAsync(rejected);
+
+        // Assert
+        Assert.Equal(429, rejected.Response.StatusCode);
+        Assert.Equal("1", rejected.Response.Headers["Retry-After"]);
+
+        // Act - one second later, one token has been refilled
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        var allowed = CreateAnonymousContext(ip);
+        await middleware.InvokeAsync(allowed);
+        var rejectedAgain = CreateAnonymousContext(ip);
+        await middleware.InvokeAsync(rejectedAgain);
+
+        // Assert
+        Assert.Equal(200, allowed.Response.StatusCode);
+        Assert.Equal(429, rejectedAgain.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_AppliesNewLimit_WhenLimitChangesForSameClient()
+    {
+        // Arrange
+        var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var ip = RandomIp();
+        var strict = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 1 }, _logger, timeProvider);
+        await strict.InvokeAsync(CreateAnonymousContext(ip));
+        var blocked = CreateAnonymousContext(ip);
+        await strict.InvokeAsync(blocked);
+        Assert.Equal(429, blocked.Response.StatusCode);
+
+        // Act - same client now has a 60/min limit, so the empty bucket refills at 1 token/s
+        var relaxed = new RateLimitingMiddleware(_next, new RateLimitOptions { AnonymousRequestsPerMinute = 60 }, _logger, timeProvider);
+        var stillEmpty = CreateAnonymousContext(ip);
+        await relaxed.InvokeAsync(stillEmpty);
+
+        // Assert - no time has passed yet, so the request is rejected with the new limit's retry delay
+        Assert.Equal(429, stillEmpty.Response.StatusCode);
+        Assert.Equal("1", stillEmpty.Response.Headers["Retry-After"]);
+
+        // Act - one second later the request is allowed
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        var context = CreateAnonymousContext(ip);
+        await relaxed.InvokeAsync(context);
+
+        // Assert
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal("60", context.Response.Headers["X-RateLimit-Limit"]);
+    }
+
+    private static System.Net.IPAddress RandomIp()
+    {
+        // Unique client per test: the token buckets are static and shared across tests.
+        return new System.Net.IPAddress(Guid.NewGuid().ToByteArray()[..4]);
+    }
+
+    private static DefaultHttpContext CreateAnonymousContext(System.Net.IPAddress ip)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Path = "/api/test";
+        context.Connection.RemoteIpAddress = ip;
+        return context;
+    }
+
+    /// <summary>
+    /// Clock that only moves when the test advances it.
+    /// </summary>
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _now;
+
+        public ManualTimeProvider(DateTimeOffset start)
+        {
+            _now = start;
+        }
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan by) => _now = _now.Add(by);
+    }
+
     // Helper to invoke private methods
     private TResult GetPrivateMethod<TResult>(object obj, string methodName, params object[] parameters)
     {

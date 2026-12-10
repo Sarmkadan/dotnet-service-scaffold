@@ -20,6 +20,7 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
     private readonly RateLimitOptions _options;
     private readonly ILogger<RateLimitingMiddleware> _logger;
     private static readonly ConcurrentDictionary<string, TokenBucketState> _buckets = new();
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RateLimitingMiddleware"/> class.
@@ -31,10 +32,27 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
         RequestDelegate next,
         RateLimitOptions options,
         ILogger<RateLimitingMiddleware> logger)
+        : this(next, options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RateLimitingMiddleware"/> class with an explicit time source.
+    /// </summary>
+    /// <param name="next">The next middleware in the request pipeline.</param>
+    /// <param name="options">The rate limiting configuration options.</param>
+    /// <param name="logger">The logger used to record rate limiting activity.</param>
+    /// <param name="timeProvider">The clock used to refill token buckets.</param>
+    internal RateLimitingMiddleware(
+        RequestDelegate next,
+        RateLimitOptions options,
+        ILogger<RateLimitingMiddleware> logger,
+        TimeProvider timeProvider)
     {
         _next = next;
         _options = options;
         _logger = logger;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
@@ -64,7 +82,8 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
 
             _logger.LogInformation("Checking rate limit for client {ClientId} with limit {Limit} per minute", clientId, limit);
 
-            var bucket = _buckets.GetOrAdd(clientId, _ => new TokenBucketState(limit));
+            var bucket = _buckets.GetOrAdd(clientId, _ => new TokenBucketState(limit, _timeProvider));
+            bucket.SetCapacity(limit);
 
             if (!bucket.TryTakeToken())
             {
@@ -119,15 +138,44 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
     /// </summary>
     private sealed class TokenBucketState
     {
+        private readonly TimeProvider _timeProvider;
+
         public double Tokens { get; set; }
-        public DateTime LastRefillTime { get; set; }
+        public DateTimeOffset LastRefillTime { get; set; }
         public int Capacity { get; set; }
 
-        public TokenBucketState(int capacity)
+        /// <summary>
+        /// Tokens added per second. Equals <see cref="Capacity"/> spread over one minute,
+        /// so a bucket with a 60/min limit refills one token per second.
+        /// </summary>
+        public double RefillRatePerSecond { get; private set; }
+
+        public TokenBucketState(int capacity, TimeProvider timeProvider)
         {
+            _timeProvider = timeProvider;
             Capacity = capacity;
+            RefillRatePerSecond = capacity / (double)RateLimitingMiddlewareConstants.SecondsPerMinute;
             Tokens = capacity;
-            LastRefillTime = DateTime.UtcNow;
+            LastRefillTime = _timeProvider.GetUtcNow();
+        }
+
+        /// <summary>
+        /// Applies a new limit to an existing bucket. Tokens accrued so far are settled at the
+        /// previous rate, and the balance is clamped to the new capacity. Does nothing when the capacity is unchanged.
+        /// </summary>
+        /// <param name="capacity">The limit in requests per minute.</param>
+        public void SetCapacity(int capacity)
+        {
+            lock (this)
+            {
+                if (Capacity == capacity)
+                    return;
+
+                RefillTokens();
+                Capacity = capacity;
+                RefillRatePerSecond = capacity / (double)RateLimitingMiddlewareConstants.SecondsPerMinute;
+                Tokens = Math.Min(Tokens, Capacity);
+            }
         }
 
         /// <summary>
@@ -169,8 +217,12 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
                 if (Tokens >= 1)
                     return 0;
 
+                // A zero-capacity bucket never refills; report a full minute instead of dividing by zero.
+                if (RefillRatePerSecond <= 0)
+                    return RateLimitingMiddlewareConstants.SecondsPerMinute;
+
                 var tokensNeeded = 1 - Tokens;
-                var secondsNeeded = tokensNeeded / RateLimitingMiddlewareConstants.TokensPerSecond;
+                var secondsNeeded = tokensNeeded / RefillRatePerSecond;
                 return (int)Math.Ceiling(secondsNeeded);
             }
         }
@@ -180,9 +232,9 @@ public class RateLimitingMiddleware : IRateLimitingMiddleware
         /// </summary>
         private void RefillTokens()
         {
-            var now = DateTime.UtcNow;
+            var now = _timeProvider.GetUtcNow();
             var elapsed = (now - LastRefillTime).TotalSeconds;
-            var tokensToAdd = elapsed * RateLimitingMiddlewareConstants.TokensPerSecond;
+            var tokensToAdd = elapsed * RefillRatePerSecond;
 
             Tokens = Math.Min(Capacity, Tokens + tokensToAdd);
             LastRefillTime = now;

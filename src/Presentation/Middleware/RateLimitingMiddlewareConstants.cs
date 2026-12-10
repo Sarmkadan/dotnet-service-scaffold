@@ -19,5 +19,4 @@ internal static class RateLimitingMiddlewareConstants
     public const int StatusCodeTooManyRequests = 429;
     public const int One = 1;
     public const int SecondsPerMinute = 60;
-    public static readonly double TokensPerSecond = 1.0 / SecondsPerMinute;
 }
