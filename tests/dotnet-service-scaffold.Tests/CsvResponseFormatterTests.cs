@@ -208,6 +208,60 @@ public class CsvResponseFormatterTests : ICsvResponseFormatterTests, IEquatable<
     }
 
     /// <summary>
+    /// Verifies that CSV formula injection is neutralized for fields starting with dangerous characters.
+    /// </summary>
+    /// <param name="input">The input string starting with a formula-triggering character.</param>
+    /// <param name="expectedPrefix">The expected prefix in the output (single quote).</param>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Theory]
+    [InlineData("=SUM(A1:A10)", "'=SUM(A1:A10)")]
+    [InlineData("+123", "'+123")]
+    [InlineData("-456", "'-456")]
+    [InlineData("@SUM", "'@SUM")]
+    [InlineData("\tTabStart", "'\tTabStart")]
+    [InlineData("\rCarriageReturn", "'\rCarriageReturn")]
+    public async Task FormatAsync_FormulaInjectionCharacters_AreNeutralized(string input, string expectedPrefix)
+    {
+        // Arrange
+        var data = new List<TestDto>
+        {
+            new TestDto { Id = 1, Name = input, Value = 1 }
+        };
+
+        // Act
+        var result = await _formatter.FormatAsync(data);
+
+        // Assert
+        Assert.Contains(expectedPrefix, result);
+    }
+
+    /// <summary>
+    /// Verifies that legitimate values starting with normal characters are not over-escaped.
+    /// </summary>
+    /// <param name="input">A legitimate string value that should not be modified.</param>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Theory]
+    [InlineData("NormalValue")]
+    [InlineData("123StartsWithNumber")]
+    [InlineData("_UnderscoreStart")]
+    [InlineData(".DotStart")]
+    [InlineData(" SpaceStart")]
+    public async Task FormatAsync_LegitimateValues_AreNotOverEscaped(string input)
+    {
+        // Arrange
+        var data = new List<TestDto>
+        {
+            new TestDto { Id = 1, Name = input, Value = 1 }
+        };
+
+        // Act
+        var result = await _formatter.FormatAsync(data);
+
+        // Assert - the value should appear as-is (without single quote prefix)
+        Assert.Contains($",{input},", result);
+    }
+
+    /// <summary>
     /// Creates a concise representation containing the fixture's identifier, name, and numeric value.
     /// </summary>
     /// <returns>A string containing the type name and current public data property values.</returns>

@@ -109,8 +109,8 @@ public class CsvResponseFormatter : IResponseFormatter
     /// - The delimiter (comma)
     /// - The quote character (double quote)
     /// - Carriage return or line feed characters
-    /// Also neutralizes CSV formula injection by prefixing fields starting with =, +, -, or @
-    /// when they could be interpreted as formulas in Excel.
+    /// Also neutralizes CSV formula injection by prefixing fields starting with =, +, -, @, tab, or CR
+    /// with a single quote when they could be interpreted as formulas in Excel/Sheets.
     /// </remarks>
     /// <param name="field">The field value to escape.</param>
     /// <returns>The properly escaped field value.</returns>
@@ -120,11 +120,13 @@ public class CsvResponseFormatter : IResponseFormatter
             return string.Empty;
 
         // Neutralize CSV formula injection attacks
-        // Excel interprets fields starting with =, +, -, @ as formulas
-        // Prefix with a space to prevent formula execution while preserving data
-        if (field.StartsWith('=') || field.StartsWith('+') || field.StartsWith('-') || field.StartsWith('@'))
+        // Excel/Sheets interpret fields starting with =, +, -, @, tab, or CR as formulas
+        // Prefix with a single quote (') to prevent formula execution while preserving data
+        // The single quote is not displayed in the cell but forces text interpretation
+        if (field.StartsWith('=') || field.StartsWith('+') || field.StartsWith('-') ||
+            field.StartsWith('@') || field.StartsWith('\t') || field.StartsWith('\r'))
         {
-            field = " " + field;
+            field = "'" + field;
         }
 
         // Determine if quoting is required per RFC 4180
