@@ -5,7 +5,9 @@
 // =============================================================================
 
 using System.ComponentModel.DataAnnotations;
+using DotnetServiceScaffold.Infrastructure.Integration;
 using DotnetServiceScaffold.Shared.Configuration;
+using Microsoft.Extensions.Options;
 
 namespace DotnetServiceScaffold.Infrastructure.ServiceMesh;
 
@@ -132,12 +134,15 @@ public static class ServiceMeshExtensions
         var adminEndpoint = configuration[$"{ServiceMeshOptions.SectionName}:{nameof(ServiceMeshOptions.AdminEndpoint)}"]
             ?? ServiceMeshOptionsConstants.DefaultAdminEndpoint;
 
-        services.AddHttpClient<ISidecarProxyService, SidecarProxyService>(client =>
+        services.AddHttpClient<ISidecarProxyService, SidecarProxyService>((provider, client) =>
         {
+            var httpOptions = provider.GetRequiredService<IOptions<HttpClientOptions>>().Value;
             client.BaseAddress = new Uri(adminEndpoint);
             client.Timeout = TimeSpan.FromSeconds(ServiceMeshOptionsConstants.HttpClientTimeoutSeconds);
+            client.MaxResponseContentBufferSize = httpOptions.MaxResponseContentBufferSize;
             client.DefaultRequestHeaders.Add(ServiceMeshOptionsConstants.UserAgentHeaderName, ServiceMeshOptionsConstants.UserAgentHeaderValue);
-        });
+        })
+        .ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler);
 
         return services;
     }

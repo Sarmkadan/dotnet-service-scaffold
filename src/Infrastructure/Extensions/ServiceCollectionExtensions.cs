@@ -90,6 +90,10 @@ public static class ServiceCollectionExtensions
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<HttpClientOptions>, HttpClientOptionsValidator>();
 
+        // Bound connections for every named client, including ones created by name without DI registration
+        services.ConfigureHttpClientDefaults(builder =>
+            builder.ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler));
+
         services.AddOptions<ResilienceOptions>()
             .BindConfiguration("Resilience")
             .ValidateDataAnnotations()
@@ -104,8 +108,10 @@ public static class ServiceCollectionExtensions
         {
             var options = provider.GetRequiredService<IOptions<HttpClientOptions>>().Value;
             client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+            client.MaxResponseContentBufferSize = options.MaxResponseContentBufferSize;
             client.DefaultRequestHeaders.Add("User-Agent", options.UserAgent);
         })
+            .ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler)
             .AddHttpMessageHandler<CorrelationIdDelegatingHandler>()
             .AddHttpMessageHandler<ResilientHttpMessageHandler>()
             .SetHandlerLifetime(TimeSpan.FromMinutes(5));
@@ -114,23 +120,31 @@ public static class ServiceCollectionExtensions
         {
             var options = provider.GetRequiredService<IOptions<HttpClientOptions>>().Value;
             client.Timeout = TimeSpan.FromSeconds(10); // Specific timeout for webhooks
+            client.MaxResponseContentBufferSize = options.MaxResponseContentBufferSize;
             client.DefaultRequestHeaders.Add("User-Agent", options.UserAgent);
         })
+            .ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler)
             .SetHandlerLifetime(TimeSpan.FromMinutes(5));
 
-services.AddHttpClient<IExternalReadClient, ExternalApiClient>(client =>
+services.AddHttpClient<IExternalReadClient, ExternalApiClient>((provider, client) =>
 {
-    client.Timeout = TimeSpan.FromSeconds(30);
-    client.DefaultRequestHeaders.Add("User-Agent", "DotnetServiceScaffold/1.0");
+    var options = provider.GetRequiredService<IOptions<HttpClientOptions>>().Value;
+    client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+    client.MaxResponseContentBufferSize = options.MaxResponseContentBufferSize;
+    client.DefaultRequestHeaders.Add("User-Agent", options.UserAgent);
 })
+.ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler)
 .AddHttpMessageHandler<CorrelationIdDelegatingHandler>()
 .AddHttpMessageHandler<ResilientHttpMessageHandler>();
 
-services.AddHttpClient<IExternalWriteClient, ExternalApiClient>(client =>
+services.AddHttpClient<IExternalWriteClient, ExternalApiClient>((provider, client) =>
 {
-    client.Timeout = TimeSpan.FromSeconds(30);
-    client.DefaultRequestHeaders.Add("User-Agent", "DotnetServiceScaffold/1.0");
+    var options = provider.GetRequiredService<IOptions<HttpClientOptions>>().Value;
+    client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+    client.MaxResponseContentBufferSize = options.MaxResponseContentBufferSize;
+    client.DefaultRequestHeaders.Add("User-Agent", options.UserAgent);
 })
+.ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler)
 .AddHttpMessageHandler<CorrelationIdDelegatingHandler>()
 .AddHttpMessageHandler<ResilientHttpMessageHandler>();
 
@@ -145,11 +159,14 @@ services.AddTransient<IExternalApiClient>(provider =>
 #pragma warning restore CS0618
 
 
-        services.AddHttpClient<IWebhookClient, WebhookClient>(client =>
+        services.AddHttpClient<IWebhookClient, WebhookClient>((provider, client) =>
         {
+            var options = provider.GetRequiredService<IOptions<HttpClientOptions>>().Value;
             client.Timeout = TimeSpan.FromSeconds(10);
-            client.DefaultRequestHeaders.Add("User-Agent", "DotnetServiceScaffold/1.0");
-        });
+            client.MaxResponseContentBufferSize = options.MaxResponseContentBufferSize;
+            client.DefaultRequestHeaders.Add("User-Agent", options.UserAgent);
+        })
+        .ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler);
 
         services.AddSingleton<IResponseFormatterFactory, ResponseFormatterFactory>();
 
@@ -194,15 +211,18 @@ services.AddTransient<IExternalApiClient>(provider =>
         services.AddHttpClient(RegistryServiceDiscoveryProvider.HttpClientName, (sp, client) =>
         {
             var opts = sp.GetRequiredService<IOptions<ServiceDiscoveryOptions>>().Value;
+            var httpOptions = sp.GetRequiredService<IOptions<HttpClientOptions>>().Value;
             client.BaseAddress = new Uri(opts.Registry.AgentEndpoint);
             client.Timeout = opts.ResolutionTimeout + TimeSpan.FromSeconds(2);
+            client.MaxResponseContentBufferSize = httpOptions.MaxResponseContentBufferSize;
             client.DefaultRequestHeaders.Add(
                 "User-Agent",
                 $"dotnet-service-scaffold/{typeof(ServiceDiscoveryProviderSelector).Assembly.GetName().Version}");
 
             if (!string.IsNullOrEmpty(opts.Registry.AclToken))
                 client.DefaultRequestHeaders.Add("X-Consul-Token", opts.Registry.AclToken);
-        });
+        })
+        .ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler);
 
         services.AddSingleton<DnsServiceDiscoveryProvider>();
         services.AddSingleton<RegistryServiceDiscoveryProvider>();

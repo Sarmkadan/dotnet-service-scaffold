@@ -35,6 +35,58 @@ public static class HttpClientFactoryValidation
     }
 
     /// <summary>
+    /// Validates the <see cref="HttpClientOptions"/> for resource limits.
+    /// Ensures MaxResponseContentBufferSize and MaxConnectionsPerServer are set to prevent DoS.
+    /// </summary>
+    /// <param name="options">The HTTP client options to validate.</param>
+    /// <returns>A list of human-readable validation problems; empty if valid.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="options"/> is null.</exception>
+    public static IReadOnlyList<string> ValidateHttpClientOptions(HttpClientOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        var problems = new List<string>();
+
+        if (options.MaxResponseContentBufferSize < 1024 || options.MaxResponseContentBufferSize > 100 * 1024 * 1024)
+        {
+            problems.Add($"MaxResponseContentBufferSize must be between 1024 bytes (1 KB) and 104857600 bytes (100 MB). Provided: {options.MaxResponseContentBufferSize}");
+        }
+
+        if (options.MaxConnectionsPerServer < 1 || options.MaxConnectionsPerServer > 1000)
+        {
+            problems.Add($"MaxConnectionsPerServer must be between 1 and 1000. Provided: {options.MaxConnectionsPerServer}");
+        }
+
+        return problems.AsReadOnly();
+    }
+
+    /// <summary>
+    /// Determines whether the <see cref="HttpClientOptions"/> are valid for resource limits.
+    /// </summary>
+    /// <param name="options">The HTTP client options to check.</param>
+    /// <returns><see langword="true"/> if valid; otherwise, <see langword="false"/>.</returns>
+    public static bool IsValidHttpClientOptions(HttpClientOptions? options) => options is not null && ValidateHttpClientOptions(options).Count == 0;
+
+    /// <summary>
+    /// Ensures that the <see cref="HttpClientOptions"/> are valid for resource limits.
+    /// </summary>
+    /// <param name="options">The HTTP client options to validate.</param>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException">Thrown if the options are invalid, containing a list of problems.</exception>
+    public static void EnsureValidHttpClientOptions(HttpClientOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        var problems = ValidateHttpClientOptions(options);
+        if (problems.Count > 0)
+        {
+            throw new ArgumentException(
+                $"HttpClientOptions resource limits are invalid. Problems: {string.Join(", ", problems)}.",
+                nameof(options));
+        }
+    }
+
+    /// <summary>
     /// Determines whether the specified <see cref="HttpClientFactory"/> instance is valid.
     /// </summary>
     /// <param name="value">The HttpClientFactory instance to check.</param>

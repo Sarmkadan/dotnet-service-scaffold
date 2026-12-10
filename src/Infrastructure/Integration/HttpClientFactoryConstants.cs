@@ -17,6 +17,18 @@ internal static class HttpClientFactoryConstants
     public const int DefaultTimeoutSeconds = 30;
 
     /// <summary>
+    /// Default maximum response content buffer size in bytes (10 MB).
+    /// Prevents unbounded memory consumption from malicious or slow-drip responses.
+    /// </summary>
+    public const long DefaultMaxResponseContentBufferSize = 10 * 1024 * 1024;
+
+    /// <summary>
+    /// Default maximum connections per server.
+    /// Limits concurrent connections to prevent resource exhaustion.
+    /// </summary>
+    public const int DefaultMaxConnectionsPerServer = 100;
+
+    /// <summary>
     /// Default User-Agent header name.
     /// </summary>
     public const string DefaultUserAgentHeaderName = "User-Agent";

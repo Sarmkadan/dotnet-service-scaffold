@@ -5,6 +5,7 @@ using DotnetServiceScaffold.Shared.Utilities;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using Xunit;
 
@@ -19,6 +20,7 @@ public class HttpClientFactoryTests : IDisposable, IHttpClientFactoryTests
     private readonly ServiceProvider _serviceProvider;
     private readonly Mock<IHttpClientFactory> _httpClientFactoryMock;
     private readonly Mock<Microsoft.Extensions.Logging.ILogger<HttpClientFactory>> _loggerMock;
+    private readonly Mock<IOptions<HttpClientOptions>> _optionsMock;
     private readonly HttpClientFactory _httpClientFactory;
 
     public HttpClientFactoryTests()
@@ -27,6 +29,8 @@ public class HttpClientFactoryTests : IDisposable, IHttpClientFactoryTests
 
         _httpClientFactoryMock = new Mock<IHttpClientFactory>();
         _loggerMock = new Mock<Microsoft.Extensions.Logging.ILogger<HttpClientFactory>>();
+        _optionsMock = new Mock<IOptions<HttpClientOptions>>();
+        _optionsMock.Setup(o => o.Value).Returns(new HttpClientOptions());
 
         // Setup mock to return a new HttpClient instance for each call
         _httpClientFactoryMock.Setup(f => f.CreateClient(It.IsAny<string>()))
@@ -38,7 +42,7 @@ public class HttpClientFactoryTests : IDisposable, IHttpClientFactoryTests
 
         _serviceProvider = services.BuildServiceProvider();
 
-        _httpClientFactory = new HttpClientFactory(_httpClientFactoryMock.Object, _loggerMock.Object);
+        _httpClientFactory = new HttpClientFactory(_httpClientFactoryMock.Object, _loggerMock.Object, _optionsMock.Object);
     }
 
     public void Dispose()

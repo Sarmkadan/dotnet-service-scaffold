@@ -5,6 +5,7 @@ using DotnetServiceScaffold.Shared.Utilities;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using System.Net.Http.Headers;
 
@@ -26,6 +27,8 @@ public static class HttpClientFactoryTestsExtensions
 
         var httpClientFactoryMock = new Mock<IHttpClientFactory>();
         var loggerMock = new Mock<ILogger<HttpClientFactory>>();
+        var optionsMock = new Mock<IOptions<HttpClientOptions>>();
+        optionsMock.Setup(o => o.Value).Returns(new HttpClientOptions());
 
         // Setup mock to return a new HttpClient instance for each call
         httpClientFactoryMock.Setup(f => f.CreateClient(It.IsAny<string>()))
@@ -36,7 +39,7 @@ public static class HttpClientFactoryTestsExtensions
             });
 
         var serviceProvider = services.BuildServiceProvider();
-        var httpClientFactory = new HttpClientFactory(httpClientFactoryMock.Object, loggerMock.Object);
+        var httpClientFactory = new HttpClientFactory(httpClientFactoryMock.Object, loggerMock.Object, optionsMock.Object);
 
         return (httpClientFactory, httpClientFactoryMock, loggerMock, serviceProvider);
     }

@@ -5,6 +5,8 @@
 // =============================================================================
 
 using DotnetServiceScaffold.Shared.Utilities;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Serilog;
 
 namespace DotnetServiceScaffold.Infrastructure.Integration;
@@ -18,26 +20,52 @@ public class HttpClientFactory : ICustomHttpClientFactory
 {
     private readonly System.Net.Http.IHttpClientFactory _factory;
     private readonly ILogger<HttpClientFactory> _logger;
+    private readonly HttpClientOptions _options;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="HttpClientFactory"/> class.
     /// </summary>
     /// <param name="factory">The framework HTTP client factory used to create named clients.</param>
     /// <param name="logger">The logger used to record client configuration activity.</param>
+    /// <param name="options">The HTTP client options containing resource limits.</param>
     /// <exception cref="ArgumentNullException">
-    /// Thrown when <paramref name="factory"/> or <paramref name="logger"/> is <see langword="null"/>.
+    /// Thrown when <paramref name="factory"/>, <paramref name="logger"/>, or <paramref name="options"/> is <see langword="null"/>.
     /// </exception>
-    public HttpClientFactory(IHttpClientFactory factory, ILogger<HttpClientFactory> logger)
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="options"/> has invalid resource limit values.
+    /// </exception>
+    public HttpClientFactory(IHttpClientFactory factory, ILogger<HttpClientFactory> logger, IOptions<HttpClientOptions> options)
     {
         ArgumentNullException.ThrowIfNull(factory);
         ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(options);
+
+        _options = options.Value;
+        _options.EnsureValid(); // Fail fast if options are invalid
+
         _factory = factory;
         _logger = logger;
     }
 
     /// <summary>
+    /// Creates the primary message handler for a named client, capping connections per server
+    /// at <see cref="HttpClientOptions.MaxConnectionsPerServer"/>.
+    /// </summary>
+    /// <param name="services">The service provider used to resolve <see cref="HttpClientOptions"/>.</param>
+    /// <returns>A new <see cref="HttpClientHandler"/> with the configured connection limit.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="services"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="HttpClientOptions"/> is not registered.</exception>
+    internal static HttpMessageHandler CreateBoundedPrimaryHandler(IServiceProvider services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        var options = services.GetRequiredService<IOptions<HttpClientOptions>>().Value;
+        return new HttpClientHandler { MaxConnectionsPerServer = options.MaxConnectionsPerServer };
+    }
+
+    /// <summary>
     /// Creates an HttpClient with default configuration for external API calls.
-    /// Includes standard timeout and User-Agent headers.
+    /// Includes standard timeout, User-Agent headers, and resource limits.
     /// </summary>
     /// <param name="name">The name of the configured client to create.</param>
     /// <returns>The configured HTTP client.</returns>
@@ -52,13 +80,17 @@ public class HttpClientFactory : ICustomHttpClientFactory
         var client = _factory.CreateClient(name);
 
         // Set standard timeouts
-        client.Timeout = TimeSpan.FromSeconds(HttpClientFactoryConstants.DefaultTimeoutSeconds);
-        _logger.LogInformation("Setting timeout to {Timeout} seconds for client {Name}", HttpClientFactoryConstants.DefaultTimeoutSeconds, name);
+        client.Timeout = TimeSpan.FromSeconds(_options.TimeoutSeconds);
+        _logger.LogInformation("Setting timeout to {Timeout} seconds for client {Name}", _options.TimeoutSeconds, name);
+
+        // Set maximum response content buffer size to prevent unbounded memory consumption
+        client.MaxResponseContentBufferSize = _options.MaxResponseContentBufferSize;
+        _logger.LogInformation("Setting MaxResponseContentBufferSize to {Size} bytes for client {Name}", _options.MaxResponseContentBufferSize, name);
 
         // Add default headers if not already present
         if (!client.DefaultRequestHeaders.Contains(HttpClientFactoryConstants.DefaultUserAgentHeaderName))
         {
-            client.DefaultRequestHeaders.Add(HttpClientFactoryConstants.DefaultUserAgentHeaderName, HttpClientFactoryConstants.DefaultUserAgentHeaderValue);
+            client.DefaultRequestHeaders.Add(HttpClientFactoryConstants.DefaultUserAgentHeaderName, _options.UserAgent);
             _logger.LogInformation("Adding default User-Agent header for client {Name}", name);
         }
 
