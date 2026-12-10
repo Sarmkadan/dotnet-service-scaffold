@@ -13,7 +13,7 @@ namespace DotnetServiceScaffold.Infrastructure.Data.Repository;
 /// </summary>
 public interface IApiKeyRepository : IRepository<ApiKey>
 {
-    Task<ApiKey?> GetByKeyPrefixAsync(string keyPrefix);
+    Task<ApiKey?> GetByKeyPrefixAsync(string keyPrefix, CancellationToken cancellationToken = default);
     Task<ApiKey?> GetByFullKeyHashAsync(string keyHash);
-    Task<IEnumerable<ApiKey>> GetActiveApiKeysForUserAsync(Guid userId);
+    Task<IEnumerable<ApiKey>> GetActiveApiKeysForUserAsync(Guid userId, CancellationToken cancellationToken = default);
 }

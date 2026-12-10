@@ -125,6 +125,8 @@ builder.Services.AddHealthChecks()
 var app = builder.Build();
 
 // Middleware configuration
+app.UseExceptionHandler();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -142,7 +144,6 @@ if (structuredLoggingOptions.EnableCorrelationId)
 app.UseHttpsRedirection();
 app.UseAuthentication();
 app.UseAuthorization();
-app.UseExceptionHandler();
 app.MapControllers();
 
 // Health check endpoint with detailed JSON response

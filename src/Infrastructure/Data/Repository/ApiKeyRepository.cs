@@ -28,16 +28,17 @@ public class ApiKeyRepository : Repository<ApiKey>, IApiKeyRepository
     /// Gets an API key by its key prefix.
     /// </summary>
     /// <param name="keyPrefix">The key prefix to search for.</param>
+    /// <param name="cancellationToken">The token used to cancel the database query.</param>
     /// <returns>
     /// A task that represents the asynchronous operation. The task result contains the matching API key,
     /// or <see langword="null"/> when no API key has the specified prefix.
     /// </returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="keyPrefix"/> is <see langword="null"/> or empty.</exception>
-    public async Task<ApiKey?> GetByKeyPrefixAsync(string keyPrefix)
+    public async Task<ApiKey?> GetByKeyPrefixAsync(string keyPrefix, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(keyPrefix);
         _logger.LogInformation("Getting API key by key prefix {KeyPrefix}", keyPrefix);
-        var result = await _dbSet.FirstOrDefaultAsync(ak => ak.KeyPrefix == keyPrefix);
+        var result = await _dbSet.FirstOrDefaultAsync(ak => ak.KeyPrefix == keyPrefix, cancellationToken);
         _logger.LogInformation("Finished getting API key by key prefix {KeyPrefix}. Found: {Found}", keyPrefix, result != null);
         return result;
     }
@@ -64,15 +65,16 @@ public class ApiKeyRepository : Repository<ApiKey>, IApiKeyRepository
     /// Gets the active, unexpired API keys that belong to a user.
     /// </summary>
     /// <param name="userId">The identifier of the user whose API keys to retrieve.</param>
+    /// <param name="cancellationToken">The token used to cancel the database query.</param>
     /// <returns>
     /// A task that represents the asynchronous operation. The task result contains the user's active,
     /// unexpired API keys.
     /// </returns>
-    public async Task<IEnumerable<ApiKey>> GetActiveApiKeysForUserAsync(Guid userId)
+    public async Task<IEnumerable<ApiKey>> GetActiveApiKeysForUserAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         _logger.LogInformation("Getting active API keys for user {UserId}", userId);
         var result = await _dbSet.Where(ak => ak.UserId == userId && ak.IsActive && (!ak.ExpiresAt.HasValue || ak.ExpiresAt > DateTime.UtcNow))
-                           .ToListAsync();
+                           .ToListAsync(cancellationToken);
         _logger.LogInformation("Finished getting active API keys for user {UserId}. Count: {Count}", userId, result.Count);
         return result;
     }

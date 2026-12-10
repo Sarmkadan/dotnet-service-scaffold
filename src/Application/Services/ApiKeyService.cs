@@ -102,7 +102,7 @@ public sealed class ApiKeyService : IApiKeyService
         if (!ApiKeyCredentials.TryParse(presentedKey, settings.ApiKeyPrefix, out var keyId, out var secret))
             return Reject(ApiKeyValidationStatus.Malformed, logKeyId: null, sourceIp);
 
-        var apiKey = await _apiKeyRepository.GetByKeyPrefixAsync(keyId);
+        var apiKey = await _apiKeyRepository.GetByKeyPrefixAsync(keyId, cancellationToken);
         if (apiKey is null)
             return Reject(ApiKeyValidationStatus.UnknownKey, keyId, sourceIp);
 
@@ -125,7 +125,7 @@ public sealed class ApiKeyService : IApiKeyService
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var keys = await _apiKeyRepository.GetActiveApiKeysForUserAsync(userId);
+        var keys = await _apiKeyRepository.GetActiveApiKeysForUserAsync(userId, cancellationToken);
         return keys.ToList();
     }
 
