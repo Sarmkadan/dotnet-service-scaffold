@@ -7,13 +7,19 @@
 namespace DotnetServiceScaffold.Presentation.Middleware;
 
 /// <summary>
-/// Interface for rate limiting middleware that implements a simple token bucket algorithm per IP address.
+/// Interface for rate limiting middleware that implements a token bucket algorithm per client IP address.
 /// </summary>
 public interface IRateLimitingMiddleware
 {
     /// <summary>
-    /// Invoke the middleware. Checks the rate limit for the client's IP and either allows
-    /// the request or returns 429 Too Many Requests.
+    /// Invokes the rate limiting middleware for the current HTTP request.
     /// </summary>
+    /// <param name="context">The HTTP context containing request and response information. Must not be null.</param>
+    /// <returns>
+    /// A task that completes when the middleware has processed the request.
+    /// If the rate limit is exceeded, the response status is set to 429 (Too Many Requests)
+    /// and the request pipeline is short-circuited.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="context"/> is null.</exception>
     Task InvokeAsync(HttpContext context);
 }
