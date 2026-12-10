@@ -52,4 +52,9 @@ public class ResilienceOptions
     /// </summary>
     [Range(1, 3_600)]
     public int CircuitBreakerBreakDurationSeconds { get; set; } = 30;
+
+    public override string ToString()
+    {
+        return $"ResilienceOptions: RetryCount={RetryCount}, BaseDelayMilliseconds={BaseDelayMilliseconds}, MaxDelayMilliseconds={MaxDelayMilliseconds}, PerAttemptTimeoutSeconds={PerAttemptTimeoutSeconds}, CircuitBreakerFailureThreshold={CircuitBreakerFailureThreshold}, CircuitBreakerBreakDurationSeconds={CircuitBreakerBreakDurationSeconds}";
+    }
 }
