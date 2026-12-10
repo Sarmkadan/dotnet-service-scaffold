@@ -56,11 +56,8 @@ public sealed class CorrelationIdMiddleware
             ? CorrelationIdMiddlewareConstants.DefaultCorrelationIdHeader
             : _options.CorrelationIdHeader;
 
-        // Try to read correlation ID from header
-        var correlationId = context.Request.Headers.TryGetValue(headerName, out var headerValue) &&
-                            !string.IsNullOrWhiteSpace(headerValue)
-            ? headerValue.ToString()
-            : null;
+        // Try to read correlation ID from header; invalid values are ignored
+        var correlationId = TryGetValidCorrelationId(context.Request.Headers, headerName);
 
         // Initialize W3C trace context if available
         var activity = Activity.Current;
@@ -114,5 +111,38 @@ public sealed class CorrelationIdMiddleware
         {
             await _next(context);
         }
+    }
+
+    /// <summary>
+    /// Returns the inbound correlation ID only when the header carries exactly one value that is at most
+    /// <see cref="CorrelationIdMiddlewareConstants.MaxCorrelationIdLength"/> characters long and contains only
+    /// ASCII letters, digits and the characters listed in <see cref="CorrelationIdMiddlewareConstants.AllowedSpecialCharacters"/>.
+    /// </summary>
+    /// <param name="headers">Inbound request headers.</param>
+    /// <param name="headerName">Name of the correlation ID header.</param>
+    /// <returns>The header value when valid; otherwise <see langword="null"/>.</returns>
+    private static string? TryGetValidCorrelationId(IHeaderDictionary headers, string headerName)
+    {
+        if (!headers.TryGetValue(headerName, out var headerValues) || headerValues.Count != 1)
+        {
+            return null;
+        }
+
+        var value = headerValues[0];
+        if (string.IsNullOrEmpty(value) || value.Length > CorrelationIdMiddlewareConstants.MaxCorrelationIdLength)
+        {
+            return null;
+        }
+
+        foreach (var c in value)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) &&
+                CorrelationIdMiddlewareConstants.AllowedSpecialCharacters.IndexOf(c) < 0)
+            {
+                return null;
+            }
+        }
+
+        return value;
     }
 }
