@@ -166,7 +166,7 @@ services.AddTransient<IExternalApiClient>(provider =>
             client.MaxResponseContentBufferSize = options.MaxResponseContentBufferSize;
             client.DefaultRequestHeaders.Add("User-Agent", options.UserAgent);
         })
-        .ConfigurePrimaryHttpMessageHandler(HttpClientFactory.CreateBoundedPrimaryHandler);
+        .ConfigurePrimaryHttpMessageHandler(WebhookClient.CreateVettedHandler);
 
         services.AddSingleton<IResponseFormatterFactory, ResponseFormatterFactory>();
 

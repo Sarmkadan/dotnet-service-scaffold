@@ -16,6 +16,8 @@ using DotnetServiceScaffold.Infrastructure.Metrics;
 using DotnetServiceScaffold.Infrastructure.Integration;
 using DotnetServiceScaffold.Shared.Utilities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Serilog;
 
 namespace DotnetServiceScaffold.Infrastructure.Integration;
@@ -447,7 +449,9 @@ public class WebhookClient : IWebhookClient
     }
 
     /// <summary>
-    /// Validates a webhook URL to prevent SSRF attacks.
+    /// Validates a webhook URL to prevent SSRF attacks. Rejects IP literals in blocked ranges, including
+    /// IPv6 literals and IPv4-mapped IPv6 forms. DNS names are checked against their resolved addresses
+    /// at connect time by <see cref="ConnectVettedAsync"/>.
     /// </summary>
     /// <param name="webhookUrl">The URL to validate.</param>
     /// <exception cref="ArgumentException">Thrown if URL is blocked by SSRF protection.</exception>
@@ -465,27 +469,21 @@ public class WebhookClient : IWebhookClient
                     nameof(webhookUrl));
             }
 
-            // SSRF Protection: Block localhost addresses
-            if (IsLocalhostAddress(uri.Host))
+            var host = NormalizeHost(uri);
+
+            // SSRF Protection: Block localhost names
+            if (IsLocalhostAddress(host))
             {
                 throw new ArgumentException(
                     "Webhook URL points to localhost which is not allowed for security reasons.",
                     nameof(webhookUrl));
             }
 
-            // SSRF Protection: Block link-local addresses (RFC 3927)
-            if (IsLinkLocalAddress(uri.Host))
+            // SSRF Protection: Block IP literals in loopback, private, link-local, CGNAT, unspecified and ULA ranges
+            if (IPAddress.TryParse(host, out var ipAddress) && IsBlockedAddress(ipAddress))
             {
                 throw new ArgumentException(
-                    "Webhook URL points to link-local address which is not allowed.",
-                    nameof(webhookUrl));
-            }
-
-            // SSRF Protection: Block private IP ranges (RFC 1918)
-            if (IsPrivateIpAddress(uri.Host))
-            {
-                throw new ArgumentException(
-                    "Webhook URL points to private IP address which is not allowed.",
+                    "Webhook URL points to a blocked network address which is not allowed.",
                     nameof(webhookUrl));
             }
 
@@ -496,28 +494,160 @@ public class WebhookClient : IWebhookClient
                     "Webhook URL points to metadata service endpoint which is not allowed.",
                     nameof(webhookUrl));
             }
-
-            // SSRF Protection: Block IPv6 loopback
-            if (uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
-                uri.Host.Equals("0:0:0:0:0:0:0:1", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new ArgumentException(
-                    "Webhook URL points to IPv6 loopback address which is not allowed.",
-                    nameof(webhookUrl));
-            }
-
-            // SSRF Protection: Block 0.0.0.0
-            if (uri.Host.Equals("0.0.0.0", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new ArgumentException(
-                    "Webhook URL points to 0.0.0.0 which is not allowed.",
-                    nameof(webhookUrl));
-            }
         }
         catch (UriFormatException ex)
         {
             throw new ArgumentException("Invalid webhook URL format", nameof(webhookUrl), ex);
         }
+    }
+
+    /// <summary>
+    /// Returns the URI host in a form that <see cref="IPAddress.TryParse(string, out IPAddress)"/> accepts:
+    /// IDN-decoded, lower-cased by the URI parser, and without the brackets around IPv6 literals.
+    /// </summary>
+    /// <param name="uri">The absolute URI whose host is normalised.</param>
+    /// <returns>The host without enclosing brackets, for example <c>::1</c> for <c>http://[::1]/</c>.</returns>
+    internal static string NormalizeHost(Uri uri)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+        return uri.IdnHost.Trim('[', ']');
+    }
+
+    /// <summary>
+    /// Determines whether an IP address falls in a range a webhook must never reach. IPv4-mapped IPv6
+    /// addresses (<c>::ffff:a.b.c.d</c>) are checked as their embedded IPv4 address.
+    /// </summary>
+    /// <param name="address">The address to check. Must not be <see langword="null"/>.</param>
+    /// <returns>
+    /// <see langword="true"/> for loopback (127.0.0.0/8, ::1), unspecified (0.0.0.0/8, ::),
+    /// private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), link-local (169.254.0.0/16, fe80::/10),
+    /// shared/CGNAT (100.64.0.0/10) and unique-local (fc00::/7) addresses; otherwise <see langword="false"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="address"/> is <see langword="null"/>.</exception>
+    internal static bool IsBlockedAddress(IPAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        var bytes = address.GetAddressBytes();
+
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            return bytes[0] == 0                                        // 0.0.0.0/8
+                || bytes[0] == 10                                       // 10.0.0.0/8
+                || bytes[0] == 127                                      // 127.0.0.0/8
+                || (bytes[0] == 100 && (bytes[1] & 0xc0) == 0x40)       // 100.64.0.0/10
+                || (bytes[0] == 169 && bytes[1] == 254)                 // 169.254.0.0/16
+                || (bytes[0] == 172 && (bytes[1] & 0xf0) == 0x10)       // 172.16.0.0/12
+                || (bytes[0] == 192 && bytes[1] == 168);                // 192.168.0.0/16
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            var leadingZeros = true;
+            for (var i = 0; i < 15; i++)
+            {
+                leadingZeros &= bytes[i] == 0;
+            }
+
+            if (leadingZeros && bytes[15] <= 1)
+            {
+                return true;                                            // :: and ::1
+            }
+
+            return (bytes[0] & 0xfe) == 0xfc                            // fc00::/7
+                || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80);     // fe80::/10
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves a host and rejects it when any of the resolved addresses is blocked. Rejecting the whole
+    /// answer (not just the first address) stops a name that mixes public and internal records from passing.
+    /// </summary>
+    /// <param name="host">The host name to resolve.</param>
+    /// <param name="resolver">The resolver used to look up the host's addresses.</param>
+    /// <param name="cancellationToken">A token that can cancel the lookup.</param>
+    /// <returns>The resolved addresses, none of which is blocked.</returns>
+    /// <exception cref="HttpRequestException">Thrown when the host resolves to no addresses or to a blocked address.</exception>
+    internal static async Task<IPAddress[]> ResolveAndVetAsync(string host, Func<string, CancellationToken, Task<IPAddress[]>> resolver, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(resolver);
+
+        var addresses = await resolver(host, cancellationToken);
+        if (addresses.Length == 0)
+        {
+            throw new HttpRequestException("Webhook host did not resolve to any address.");
+        }
+
+        if (Array.Exists(addresses, IsBlockedAddress))
+        {
+            throw new HttpRequestException("Webhook host resolves to a blocked network address which is not allowed.");
+        }
+
+        return addresses;
+    }
+
+    /// <summary>
+    /// Creates the primary handler for the webhook <see cref="HttpClient"/>. Every new connection, including
+    /// connections for redirect targets, resolves its host and connects to a vetted address, so a DNS name that
+    /// points at an internal address is refused. Proxies are disabled because a proxy would resolve the target itself.
+    /// </summary>
+    /// <param name="services">The service provider used to resolve <see cref="HttpClientOptions"/>.</param>
+    /// <returns>A <see cref="SocketsHttpHandler"/> with the configured connection limit and the vetted connect callback.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="services"/> is <see langword="null"/>.</exception>
+    internal static HttpMessageHandler CreateVettedHandler(IServiceProvider services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        var options = services.GetRequiredService<IOptions<HttpClientOptions>>().Value;
+        return new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = options.MaxConnectionsPerServer,
+            UseProxy = false,
+            ConnectCallback = ConnectVettedAsync,
+        };
+    }
+
+    /// <summary>
+    /// Connects to the first address of a host that passes <see cref="ResolveAndVetAsync"/>.
+    /// </summary>
+    /// <param name="context">The connection context carrying the target host and port.</param>
+    /// <param name="cancellationToken">A token that can cancel the lookup or connection.</param>
+    /// <returns>A network stream connected to the vetted address.</returns>
+    /// <exception cref="HttpRequestException">Thrown when the host is blocked, does not resolve, or no address accepts the connection.</exception>
+    private static async ValueTask<Stream> ConnectVettedAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        var endPoint = context.DnsEndPoint;
+        var addresses = await ResolveAndVetAsync(endPoint.Host, (host, ct) => Dns.GetHostAddressesAsync(host, ct), cancellationToken);
+
+        SocketException? lastError = null;
+        foreach (var address in addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(address, endPoint.Port), cancellationToken);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (SocketException ex)
+            {
+                socket.Dispose();
+                lastError = ex;
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        throw new HttpRequestException("Unable to connect to the webhook host.", lastError);
     }
 
     /// <summary>
@@ -546,66 +676,6 @@ public class WebhookClient : IWebhookClient
                normalizedHost == "::1" ||
                normalizedHost.StartsWith("127.") ||
                normalizedHost.StartsWith("0.");
-    }
-
-    /// <summary>
-    /// Checks if a hostname is a link-local address (RFC 3927).
-    /// </summary>
-    private static bool IsLinkLocalAddress(string host)
-    {
-        // Link-local IPv4: 169.254.0.0/16
-        // Link-local IPv6: fe80::/10
-
-        if (IPAddress.TryParse(host, out var ipAddress))
-        {
-            // IPv4 link-local
-            if (ipAddress.AddressFamily == AddressFamily.InterNetwork)
-            {
-                var bytes = ipAddress.GetAddressBytes();
-                return bytes[0] == 169 && bytes[1] == 254;
-            }
-
-            // IPv6 link-local
-            if (ipAddress.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                var bytes = ipAddress.GetAddressBytes();
-                return bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80; // fe80::/10
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Checks if a hostname is a private IP address (RFC 1918).
-    /// </summary>
-    private static bool IsPrivateIpAddress(string host)
-    {
-        if (IPAddress.TryParse(host, out var ipAddress))
-        {
-            var bytes = ipAddress.GetAddressBytes();
-
-            // IPv4 private ranges:
-            // 10.0.0.0/8
-            // 172.16.0.0/12
-            // 192.168.0.0/16
-            if (ipAddress.AddressFamily == AddressFamily.InterNetwork)
-            {
-                if (bytes[0] == 10) return true; // 10.0.0.0/8
-                if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true; // 172.16.0.0/12
-                if (bytes[0] == 192 && bytes[1] == 168) return true; // 192.168.0.0/16
-                if (bytes[0] == 127) return true; // loopback
-                if (bytes[0] == 169 && bytes[1] == 254) return true; // link-local
-            }
-
-            // IPv6 unique local addresses: fc00::/7
-            if (ipAddress.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                return (bytes[0] & 0xfe) == 0xfc; // fc00::/7
-            }
-        }
-
-        return false;
     }
 
     /// <summary>
