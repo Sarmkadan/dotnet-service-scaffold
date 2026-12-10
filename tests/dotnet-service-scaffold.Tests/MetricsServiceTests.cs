@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using DotnetServiceScaffold.Infrastructure.Metrics;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
 
@@ -331,5 +333,74 @@ public class MetricsServiceTests
         // Assert
         var metrics = GetMetricsInternal();
         Assert.Empty(metrics);
+    }
+
+    [Fact]
+    public async Task IncrementCounter_WhenCalledConcurrently_ReturnsExactTotal()
+    {
+        // Arrange
+        const int taskCount = 8;
+        const int incrementsPerTask = 10_000;
+        const long expectedTotal = (long)taskCount * incrementsPerTask;
+        var sut = new MetricsService(NullLogger<MetricsService>.Instance);
+        var tasks = new List<Task>(taskCount);
+
+        // Act
+        for (int t = 0; t < taskCount; t++)
+        {
+            tasks.Add(Task.Run(() =>
+            {
+                for (int i = 0; i < incrementsPerTask; i++)
+                {
+                    sut.IncrementCounter("concurrent_counter");
+                }
+            }));
+        }
+        await Task.WhenAll(tasks);
+
+        // Assert
+        var metric = GetMetricsOf(sut)["concurrent_counter"];
+        Assert.Equal(MetricType.Counter, metric.Type);
+        Assert.Equal((double)expectedTotal, metric.Value);
+    }
+
+    [Fact]
+    public async Task RecordTiming_WhenCalledConcurrently_CountAndSumAreExact()
+    {
+        // Arrange
+        const int taskCount = 8;
+        const int callsPerTask = 10_000;
+        // Each task records the cycle 0..9 repeated callsPerTask / 10 times: sum per task = 45 * 1000.
+        const long expectedCount = (long)taskCount * callsPerTask;
+        const long expectedSum = taskCount * (callsPerTask / 10) * 45L;
+        var sut = new MetricsService(NullLogger<MetricsService>.Instance);
+        var tasks = new List<Task>(taskCount);
+
+        // Act
+        for (int t = 0; t < taskCount; t++)
+        {
+            tasks.Add(Task.Run(() =>
+            {
+                for (int i = 0; i < callsPerTask; i++)
+                {
+                    sut.RecordTiming("concurrent_timer", i % 10);
+                }
+            }));
+        }
+        await Task.WhenAll(tasks);
+
+        // Assert
+        var metric = GetMetricsOf(sut)["concurrent_timer"];
+        Assert.Equal(MetricType.Timer, metric.Type);
+        Assert.Equal(expectedCount, metric.Count);
+        Assert.Equal((double)expectedSum, metric.Value);
+        Assert.Equal(0L, metric.Min);
+        Assert.Equal(9L, metric.Max);
+    }
+
+    private static Dictionary<string, MetricValue> GetMetricsOf(MetricsService service)
+    {
+        var field = typeof(MetricsService).GetField("_metrics", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        return new Dictionary<string, MetricValue>((ConcurrentDictionary<string, MetricValue>)field!.GetValue(service)!);
     }
 }

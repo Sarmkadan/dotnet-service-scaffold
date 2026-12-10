@@ -68,7 +68,10 @@ public class MetricsService : IMetricsService
             new MetricValue { Type = MetricType.Counter, Value = value },
             (_, existing) =>
             {
-                existing.Value += value;
+                lock (existing.SyncRoot)
+                {
+                    existing.Value += value;
+                }
                 return existing;
             });
 
@@ -120,10 +123,13 @@ public class MetricsService : IMetricsService
             new MetricValue { Type = MetricType.Timer, Value = elapsedMs, Count = 1, Min = elapsedMs, Max = elapsedMs },
             (_, existing) =>
             {
-                existing.Value += elapsedMs;
-                existing.Count++;
-                if (elapsedMs < existing.Min) existing.Min = elapsedMs;
-                if (elapsedMs > existing.Max) existing.Max = elapsedMs;
+                lock (existing.SyncRoot)
+                {
+                    existing.Value += elapsedMs;
+                    existing.Count++;
+                    if (elapsedMs < existing.Min) existing.Min = elapsedMs;
+                    if (elapsedMs > existing.Max) existing.Max = elapsedMs;
+                }
                 return existing;
             });
 
@@ -188,8 +194,11 @@ public class MetricsService : IMetricsService
             new MetricValue { Type = MetricType.Histogram, Value = value, Buckets = buckets, Count = 1 },
             (_, existing) =>
             {
-                existing.Value += value;
-                existing.Count++;
+                lock (existing.SyncRoot)
+                {
+                    existing.Value += value;
+                    existing.Count++;
+                }
                 return existing;
             });
 
@@ -220,27 +229,32 @@ public class MetricsService : IMetricsService
             if (metric.Type == MetricType.Histogram && (metric.Buckets == null || metric.BucketCounts == null))
                 _logger.LogWarning("Using degraded serialization for histogram metric {MetricKey} because bucket data is incomplete", kvp.Key);
 
-        object metricData = metric.Type switch
-        {
-            MetricType.Timer => new
+            // Snapshot under the same lock the writers use so Count, Value, Min and Max are read consistently.
+            object metricData;
+            lock (metric.SyncRoot)
             {
-                type = typeName,
-                totalMs = metric.Value,
-                count = metric.Count,
-                avgMs = metric.Count > 0 ? metric.Value / metric.Count : 0,
-                minMs = metric.Min,
-                maxMs = metric.Max
-            },
-            MetricType.Histogram when metric.Buckets != null && metric.BucketCounts != null => new
-            {
-                type = typeName,
-                sum = metric.BucketSum ?? metric.Value,
-                count = metric.Count,
-                buckets = metric.Buckets,
-                bucketCounts = metric.BucketCounts
-            },
-            _ => new { type = typeName, value = metric.Value }
-        };
+                metricData = metric.Type switch
+                {
+                    MetricType.Timer => new
+                    {
+                        type = typeName,
+                        totalMs = metric.Value,
+                        count = metric.Count,
+                        avgMs = metric.Count > 0 ? metric.Value / metric.Count : 0,
+                        minMs = metric.Min,
+                        maxMs = metric.Max
+                    },
+                    MetricType.Histogram when metric.Buckets != null && metric.BucketCounts != null => new
+                    {
+                        type = typeName,
+                        sum = metric.BucketSum ?? metric.Value,
+                        count = metric.Count,
+                        buckets = metric.Buckets,
+                        bucketCounts = metric.BucketCounts
+                    },
+                    _ => new { type = typeName, value = metric.Value }
+                };
+            }
 
             result[kvp.Key] = metricData;
         }
@@ -319,6 +333,12 @@ public class MetricValue
     public double[]? Buckets { get; set; }
     public long[]? BucketCounts { get; set; }
     public long? BucketSum { get; set; }
+
+    /// <summary>
+    /// Guards in-place updates to <see cref="Value"/>, <see cref="Count"/>, <see cref="Min"/> and <see cref="Max"/>
+    /// so that readers never observe a partially applied update.
+    /// </summary>
+    internal object SyncRoot { get; } = new();
 
     public override string ToString() =>
         $"{nameof(MetricValue)} {{ Type = {Type}, Value = {Value}, Count = {Count}, Min = {Min}, Max = {Max}, Buckets = {Buckets} }}";
