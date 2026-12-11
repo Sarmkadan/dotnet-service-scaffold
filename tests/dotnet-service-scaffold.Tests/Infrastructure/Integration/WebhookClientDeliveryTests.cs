@@ -12,6 +12,7 @@ using DotnetServiceScaffold.Domain.Models;
 using DotnetServiceScaffold.Infrastructure.Data;
 using DotnetServiceScaffold.Infrastructure.Integration;
 using DotnetServiceScaffold.Infrastructure.Metrics;
+using DotnetServiceScaffold.Tests.Infrastructure.Http;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -30,6 +31,7 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
     private const string TestWebhookUrl = "https://hooks.example.com/receive";
     private const string TestPayloadJson = "{\"Event\":\"order.created\",\"Id\":42}";
     private const string TestSecret = "test-webhook-secret";
+    private static readonly DateTimeOffset Now = new(2026, 12, 11, 0, 0, 0, TimeSpan.Zero);
 
     private static readonly object TestPayload = new { Event = "order.created", Id = 42 };
 
@@ -157,6 +159,74 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
         history.Should().OnlyContain(a => a.StatusCode == 503);
     }
 
+    /// <summary>
+    /// Verifies that a 429 with a delta-seconds Retry-After is retried after that delay instead of the fixed backoff.
+    /// </summary>
+    [Fact]
+    public async Task DeliverAsync_TooManyRequestsWithRetryAfterDelta_RetriesAfterServerRequestedDelay()
+    {
+        // Arrange
+        var timeProvider = new RecordingTimeProvider(Now);
+        var client = CreateClient(timeProvider);
+        _handler.Enqueue((_, _) => Task.FromResult(ResponseWithRetryAfter(HttpStatusCode.TooManyRequests, "7")));
+        _handler.Enqueue((_, _) => Task.FromResult(ResponseWithRetryAfter(HttpStatusCode.TooManyRequests, "7")));
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        // Act
+        var result = await client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeTrue();
+        result.AttemptCount.Should().Be(3);
+        timeProvider.Delays.Should().Equal(TimeSpan.FromSeconds(7), TimeSpan.FromSeconds(7));
+    }
+
+    /// <summary>
+    /// Verifies that a 503 with an HTTP-date Retry-After is retried after the time remaining until that date.
+    /// </summary>
+    [Fact]
+    public async Task DeliverAsync_ServiceUnavailableWithRetryAfterDate_RetriesAfterTimeRemainingUntilDate()
+    {
+        // Arrange
+        var timeProvider = new RecordingTimeProvider(Now);
+        var client = CreateClient(timeProvider);
+        var retryAt = Now.AddSeconds(5).ToString("R");
+        _handler.Enqueue((_, _) => Task.FromResult(ResponseWithRetryAfter(HttpStatusCode.ServiceUnavailable, retryAt)));
+        _handler.Enqueue((_, _) => Task.FromResult(ResponseWithRetryAfter(HttpStatusCode.ServiceUnavailable, retryAt)));
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        // Act
+        var result = await client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeTrue();
+        result.AttemptCount.Should().Be(3);
+        timeProvider.Delays.Should().Equal(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
+    /// Verifies that a Retry-After longer than the webhook cap ends delivery without waiting, and dead-letters the payload.
+    /// </summary>
+    [Fact]
+    public async Task DeliverAsync_RetryAfterAboveCap_StopsRetryingAndDeadLetters()
+    {
+        // Arrange
+        var timeProvider = new RecordingTimeProvider(Now);
+        var client = CreateClient(timeProvider);
+        var aboveCapSeconds = (WebhookClientConstants.MaxRetryAfterDelayMs / 1000) + 1;
+        _handler.Enqueue((_, _) => Task.FromResult(ResponseWithRetryAfter(HttpStatusCode.TooManyRequests, aboveCapSeconds.ToString())));
+
+        // Act
+        var result = await client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeFalse();
+        result.StatusCode.Should().Be(429);
+        result.AttemptCount.Should().Be(1);
+        timeProvider.Delays.Should().BeEmpty();
+        (await DeadLettersAsync()).Should().ContainSingle().Which.LastStatusCode.Should().Be(429);
+    }
+
     [Fact]
     public async Task DeliverAsync_CallerCancelled_ReturnsCancelledAndPersistsNothing()
     {
@@ -278,6 +348,16 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
 
     private Task<List<WebhookDeadLetter>> DeadLettersAsync() =>
         _dbContext.WebhookDeadLetters.AsNoTracking().ToListAsync();
+
+    private WebhookClient CreateClient(TimeProvider timeProvider) =>
+        new(_httpClient, Substitute.For<ILogger<WebhookClient>>(), _dbContext, _metrics, timeProvider);
+
+    private static HttpResponseMessage ResponseWithRetryAfter(HttpStatusCode statusCode, string retryAfter)
+    {
+        var response = new HttpResponseMessage(statusCode);
+        response.Headers.TryAddWithoutValidation("Retry-After", retryAfter);
+        return response;
+    }
 
     /// <summary>
     /// Records every request body and signature header and replays queued responses in order.

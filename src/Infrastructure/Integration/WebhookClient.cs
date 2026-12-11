@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.Json;
 using DotnetServiceScaffold.Domain.Models;
 using DotnetServiceScaffold.Infrastructure.Data;
+using DotnetServiceScaffold.Infrastructure.Http;
 using DotnetServiceScaffold.Infrastructure.Metrics;
 using DotnetServiceScaffold.Infrastructure.Integration;
 using DotnetServiceScaffold.Shared.Utilities;
@@ -79,6 +80,7 @@ public class WebhookClient : IWebhookClient
     private readonly ILogger<WebhookClient> _logger;
     private readonly ServiceScaffoldDbContext _dbContext;
     private readonly IMetricsService _metricsService;
+    private readonly TimeProvider _timeProvider;
     // Constants are now in WebhookClientConstants
 
     /// <summary>
@@ -93,16 +95,31 @@ public class WebhookClient : IWebhookClient
     /// <paramref name="dbContext"/>, or <paramref name="metricsService"/> is <see langword="null"/>.
     /// </exception>
     public WebhookClient(HttpClient httpClient, ILogger<WebhookClient> logger, ServiceScaffoldDbContext dbContext, IMetricsService metricsService)
+        : this(httpClient, logger, dbContext, metricsService, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance with an explicit clock, so retry delays can be observed in tests.
+    /// </summary>
+    /// <param name="httpClient">The HTTP client used to deliver webhook requests.</param>
+    /// <param name="logger">Logger used for delivery diagnostics.</param>
+    /// <param name="dbContext">Database context used to persist dead-lettered deliveries.</param>
+    /// <param name="metricsService">Metrics sink used to surface delivery-attempt metadata.</param>
+    /// <param name="timeProvider">Clock used for retry delays and for resolving HTTP-date <c>Retry-After</c> values.</param>
+    internal WebhookClient(HttpClient httpClient, ILogger<WebhookClient> logger, ServiceScaffoldDbContext dbContext, IMetricsService metricsService, TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(dbContext);
         ArgumentNullException.ThrowIfNull(metricsService);
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
         _httpClient = httpClient;
         _logger = logger;
         _dbContext = dbContext;
         _metricsService = metricsService;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
@@ -187,6 +204,7 @@ public class WebhookClient : IWebhookClient
             int? statusCode = null;
             string? errorMessage = null;
             var retryable = true;
+            TimeSpan? retryAfter = null;
             HttpResponseMessage? response = null;
 
             try
@@ -222,6 +240,19 @@ public class WebhookClient : IWebhookClient
 
                 retryable = HttpUtility.IsRetryableStatusCode(statusCode.Value);
                 errorMessage = $"Non-success status code {statusCode}";
+
+                if (retryable)
+                {
+                    retryAfter = RetryAfterHelper.TryGetDelay(response, _timeProvider);
+                    var maxRetryAfter = TimeSpan.FromMilliseconds(WebhookClientConstants.MaxRetryAfterDelayMs);
+                    if (retryAfter > maxRetryAfter)
+                    {
+                        retryable = false;
+                        _logger.LogWarning(
+                            "Webhook {WebhookId} Retry-After of {RetryAfterSeconds}s exceeds the {MaxRetryAfterSeconds}s cap; not retrying",
+                            webhookId, retryAfter.Value.TotalSeconds, maxRetryAfter.TotalSeconds);
+                    }
+                }
 
                 if (!retryable)
                 {
@@ -290,13 +321,13 @@ public class WebhookClient : IWebhookClient
                 return WebhookDeliveryResult.Failure(statusCode, errorMessage, attempts);
             }
 
-            // Wait before retry with exponential backoff
+            // Wait before retry: the server's Retry-After if it sent one, otherwise exponential backoff
             if (attempt < WebhookClientConstants.MaxRetries - 1)
             {
                 var delayMs = WebhookClientConstants.InitialRetryDelayMs * (int)Math.Pow(2, attempt);
                 try
                 {
-                    await Task.Delay(delayMs, cancellationToken);
+                    await Task.Delay(retryAfter ?? TimeSpan.FromMilliseconds(delayMs), _timeProvider, cancellationToken);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {

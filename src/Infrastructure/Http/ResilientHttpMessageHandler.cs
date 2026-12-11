@@ -25,6 +25,7 @@ public class ResilientHttpMessageHandler : DelegatingHandler
     private readonly IOptionsMonitor<ResilienceOptions> _optionsMonitor;
     private readonly CircuitBreakerRegistry _circuitBreakers;
     private readonly ILogger<ResilientHttpMessageHandler> _logger;
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ResilientHttpMessageHandler"/> class.
@@ -40,14 +41,32 @@ public class ResilientHttpMessageHandler : DelegatingHandler
         IOptionsMonitor<ResilienceOptions> optionsMonitor,
         CircuitBreakerRegistry circuitBreakers,
         ILogger<ResilientHttpMessageHandler> logger)
+        : this(optionsMonitor, circuitBreakers, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance with an explicit clock, so retry delays can be observed in tests.
+    /// </summary>
+    /// <param name="optionsMonitor">Live-reloadable resilience configuration.</param>
+    /// <param name="circuitBreakers">Registry providing the circuit breaker for each upstream origin.</param>
+    /// <param name="logger">Logger used to record retry and circuit-breaker events.</param>
+    /// <param name="timeProvider">Clock used for retry delays and for resolving HTTP-date <c>Retry-After</c> values.</param>
+    internal ResilientHttpMessageHandler(
+        IOptionsMonitor<ResilienceOptions> optionsMonitor,
+        CircuitBreakerRegistry circuitBreakers,
+        ILogger<ResilientHttpMessageHandler> logger,
+        TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(optionsMonitor);
         ArgumentNullException.ThrowIfNull(circuitBreakers);
         ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
         _optionsMonitor = optionsMonitor;
         _circuitBreakers = circuitBreakers;
         _logger = logger;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
@@ -102,6 +121,22 @@ public class ResilientHttpMessageHandler : DelegatingHandler
 
                     if (attempt > maxRetries)
                         return response;
+
+                    var serverDelay = RetryAfterHelper.TryGetDelay(response, _timeProvider);
+                    if (serverDelay is { } requestedDelay)
+                    {
+                        var maxServerDelay = TimeSpan.FromMilliseconds(options.MaxDelayMilliseconds);
+                        if (requestedDelay > maxServerDelay)
+                        {
+                            _logger.LogWarning(
+                                "Upstream requested Retry-After of {RetryAfterSeconds}s, above the {MaxDelaySeconds}s cap; returning the response without retrying.",
+                                requestedDelay.TotalSeconds, maxServerDelay.TotalSeconds);
+                            return response;
+                        }
+
+                        await Task.Delay(requestedDelay, _timeProvider, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
 
                     await DelayBeforeRetryAsync(options, attempt, cancellationToken).ConfigureAwait(false);
                     continue;
@@ -189,12 +224,12 @@ public class ResilientHttpMessageHandler : DelegatingHandler
     /// <summary>
     /// Computes an exponential backoff delay with full jitter and waits before the next attempt.
     /// </summary>
-    private static Task DelayBeforeRetryAsync(ResilienceOptions options, int attempt, CancellationToken cancellationToken)
+    private Task DelayBeforeRetryAsync(ResilienceOptions options, int attempt, CancellationToken cancellationToken)
     {
         var exponential = options.BaseDelayMilliseconds * Math.Pow(2, attempt - 1);
         var capped = Math.Min(exponential, options.MaxDelayMilliseconds);
         var jittered = Random.Shared.NextDouble() * capped;
-        return Task.Delay(TimeSpan.FromMilliseconds(jittered), cancellationToken);
+        return Task.Delay(TimeSpan.FromMilliseconds(jittered), _timeProvider, cancellationToken);
     }
 
     /// <summary>

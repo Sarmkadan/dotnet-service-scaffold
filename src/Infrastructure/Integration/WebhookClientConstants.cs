@@ -13,6 +13,12 @@ internal static class WebhookClientConstants
     /// <summary>Initial delay in milliseconds between retry attempts.</summary>
     public const int InitialRetryDelayMs = 1000;
 
+    /// <summary>
+    /// Longest <c>Retry-After</c> delay, in milliseconds, that webhook delivery will wait for. A longer
+    /// requested delay ends the delivery sequence instead of retrying.
+    /// </summary>
+    public const int MaxRetryAfterDelayMs = 60_000;
+
     /// <summary>HTTP header name for the HMAC-SHA256 signature.</summary>
     public const string SignatureHeaderName = "X-Signature";
 
