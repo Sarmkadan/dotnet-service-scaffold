@@ -1,0 +1,356 @@
+#nullable enable
+// =============================================================================
+// Author: Vladyslav Zaiets | https://sarmkadan.com
+// CTO & Software Architect
+// =============================================================================
+
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using DotnetServiceScaffold.Domain.Models;
+using DotnetServiceScaffold.Infrastructure.Data;
+using DotnetServiceScaffold.Infrastructure.Integration;
+using DotnetServiceScaffold.Infrastructure.Metrics;
+using FluentAssertions;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using NSubstitute;
+
+namespace DotnetServiceScaffold.Tests.Infrastructure.Integration;
+
+/// <summary>
+/// Unit tests for <see cref="WebhookClient"/> delivery, retry, HMAC signing, dead-letter persistence and replay.
+/// Retry backoff uses the fixed <see cref="WebhookClientConstants.InitialRetryDelayMs"/>, so tests that reach
+/// the backoff phase spend roughly three seconds in delays.
+/// </summary>
+public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTests
+{
+    private const string TestWebhookUrl = "https://hooks.example.com/receive";
+    private const string TestPayloadJson = "{\"Event\":\"order.created\",\"Id\":42}";
+    private const string TestSecret = "test-webhook-secret";
+
+    private static readonly object TestPayload = new { Event = "order.created", Id = 42 };
+
+    private readonly SqliteConnection _connection;
+    private readonly ServiceScaffoldDbContext _dbContext;
+    private readonly StubHttpMessageHandler _handler = new();
+    private readonly FakeMetricsService _metrics = new();
+    private readonly HttpClient _httpClient;
+    private readonly WebhookClient _client;
+    private bool _disposed;
+
+    public WebhookClientDeliveryTests()
+    {
+        _connection = new SqliteConnection("DataSource=:memory:");
+        _connection.Open();
+
+        _dbContext = new ServiceScaffoldDbContext(
+            new DbContextOptionsBuilder<ServiceScaffoldDbContext>().UseSqlite(_connection).Options,
+            Substitute.For<ILogger<ServiceScaffoldDbContext>>());
+        _dbContext.Database.EnsureCreated();
+
+        _httpClient = new HttpClient(_handler);
+        _client = new WebhookClient(
+            _httpClient,
+            Substitute.For<ILogger<WebhookClient>>(),
+            _dbContext,
+            _metrics);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _httpClient.Dispose();
+        _dbContext.Dispose();
+        _connection.Dispose();
+        _disposed = true;
+    }
+
+    [Fact]
+    public async Task DeliverAsync_FirstAttemptSucceeds_ReturnsDeliveredWithSingleAttempt()
+    {
+        // Arrange
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        // Act
+        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeTrue();
+        result.StatusCode.Should().Be(200);
+        result.AttemptCount.Should().Be(1);
+        result.Attempts.Should().ContainSingle().Which.AttemptNumber.Should().Be(1);
+        result.Cancelled.Should().BeFalse();
+        _handler.Requests.Should().HaveCount(1);
+        (await DeadLettersAsync()).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task DeliverAsync_TransientFailuresThenSuccess_RetriesUntilDelivered()
+    {
+        // Arrange
+        _handler.Enqueue(HttpStatusCode.ServiceUnavailable);
+        _handler.Enqueue(HttpStatusCode.ServiceUnavailable);
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        // Act
+        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeTrue();
+        result.StatusCode.Should().Be(200);
+        result.AttemptCount.Should().Be(3);
+        result.Attempts.Select(a => a.AttemptNumber).Should().Equal(1, 2, 3);
+        result.Attempts.Select(a => a.StatusCode).Should().Equal(503, 503, 200);
+        _handler.Requests.Should().HaveCount(3);
+        (await DeadLettersAsync()).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task DeliverAsync_NonRetryableStatus_DeadLetteredAfterSingleAttempt()
+    {
+        // Arrange
+        _handler.Enqueue(HttpStatusCode.BadRequest);
+
+        // Act
+        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeFalse();
+        result.StatusCode.Should().Be(400);
+        result.AttemptCount.Should().Be(1);
+        _handler.Requests.Should().HaveCount(1);
+
+        var deadLetter = (await DeadLettersAsync()).Should().ContainSingle().Subject;
+        deadLetter.AttemptCount.Should().Be(1);
+        deadLetter.LastStatusCode.Should().Be(400);
+        deadLetter.IsResolved.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeliverAsync_RetriesExhausted_PersistsDeadLetterWithAllAttempts()
+    {
+        // Arrange
+        for (var i = 0; i < WebhookClientConstants.MaxRetries; i++)
+        {
+            _handler.Enqueue(HttpStatusCode.ServiceUnavailable);
+        }
+
+        // Act
+        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload);
+
+        // Assert
+        result.Delivered.Should().BeFalse();
+        result.AttemptCount.Should().Be(WebhookClientConstants.MaxRetries);
+        _handler.Requests.Should().HaveCount(WebhookClientConstants.MaxRetries);
+
+        var deadLetter = (await DeadLettersAsync()).Should().ContainSingle().Subject;
+        deadLetter.AttemptCount.Should().Be(WebhookClientConstants.MaxRetries);
+        deadLetter.LastStatusCode.Should().Be(503);
+
+        var history = JsonSerializer.Deserialize<List<WebhookAttemptRecord>>(deadLetter.AttemptHistoryJson)!;
+        history.Select(a => a.AttemptNumber).Should().Equal(Enumerable.Range(1, WebhookClientConstants.MaxRetries));
+        history.Should().OnlyContain(a => a.StatusCode == 503);
+    }
+
+    [Fact]
+    public async Task DeliverAsync_CallerCancelled_ReturnsCancelledAndPersistsNothing()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource();
+        _handler.Enqueue((_, cancellationToken) =>
+        {
+            cts.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        // Act
+        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload, cancellationToken: cts.Token);
+
+        // Assert
+        result.Cancelled.Should().BeTrue();
+        result.Delivered.Should().BeFalse();
+        result.Attempts.Should().ContainSingle();
+        _handler.Requests.Should().HaveCount(1);
+        (await DeadLettersAsync()).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task DeliverAsync_SecretProvided_SignsExactBodySentWithHmacSha256()
+    {
+        // Arrange
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        // Act
+        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload, webhookSecret: TestSecret);
+
+        // Assert
+        result.Delivered.Should().BeTrue();
+        var request = _handler.Requests.Should().ContainSingle().Subject;
+        request.Body.Should().Equal(Encoding.UTF8.GetBytes(TestPayloadJson));
+
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(TestSecret));
+        var expectedSignature = Convert.ToBase64String(hmac.ComputeHash(request.Body));
+        request.Signature.Should().Be($"HMAC-SHA256={expectedSignature}");
+    }
+
+    [Fact]
+    public async Task ReplayDeadLetterAsync_Succeeds_ContinuesNumberingAndResolves()
+    {
+        // Arrange
+        var deadLetter = new WebhookDeadLetter
+        {
+            Id = Guid.NewGuid(),
+            WebhookId = "replay-webhook-id",
+            WebhookUrl = TestWebhookUrl,
+            PayloadJson = TestPayloadJson,
+            EventType = "order.created",
+            AttemptCount = 3,
+            AttemptHistoryJson = "[]",
+        };
+        _dbContext.WebhookDeadLetters.Add(deadLetter);
+        await _dbContext.SaveChangesAsync();
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        // Act
+        var replayed = await _client.ReplayDeadLetterAsync(deadLetter.Id);
+
+        // Assert
+        replayed.Should().BeTrue();
+        var stored = await _dbContext.WebhookDeadLetters.AsNoTracking().SingleAsync(d => d.Id == deadLetter.Id);
+        stored.IsResolved.Should().BeTrue();
+        stored.ResolvedAt.Should().NotBeNull();
+
+        _metrics.Counters
+            .Where(c => c.Name == WebhookClientConstants.WebhookDeliveryAttemptsMetric)
+            .Select(c => c.Tags![WebhookClientConstants.MetricTagAttempt])
+            .Should().Equal((deadLetter.AttemptCount + 1).ToString());
+    }
+
+    [Fact]
+    public async Task ReplayDeadLetterAsync_AlreadyResolved_ThrowsInvalidOperationException()
+    {
+        // Arrange
+        var deadLetter = new WebhookDeadLetter
+        {
+            Id = Guid.NewGuid(),
+            WebhookId = "resolved-webhook-id",
+            WebhookUrl = TestWebhookUrl,
+            PayloadJson = TestPayloadJson,
+            AttemptCount = 1,
+            AttemptHistoryJson = "[]",
+            IsResolved = true,
+            ResolvedAt = DateTime.UtcNow,
+        };
+        _dbContext.WebhookDeadLetters.Add(deadLetter);
+        await _dbContext.SaveChangesAsync();
+
+        // Act
+        Func<Task> act = () => _client.ReplayDeadLetterAsync(deadLetter.Id);
+
+        // Assert
+        await act.Should().ThrowAsync<InvalidOperationException>();
+        _handler.Requests.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("ftp://hooks.example.com/receive")]
+    [InlineData("http://localhost/hook")]
+    [InlineData("http://10.0.0.5/hook")]
+    [InlineData("http://169.254.169.254/latest/meta-data")]
+    [InlineData("http://foo.internal/hook")]
+    public async Task ValidateWebhookUrl_UnsafeOrUnsupportedUrl_ThrowsArgumentException(string webhookUrl)
+    {
+        // Arrange: ValidateWebhookUrl is private, so it is exercised through DeliverAsync, which runs it before any request.
+
+        // Act
+        Func<Task> act = () => _client.DeliverAsync(webhookUrl, TestPayload);
+
+        // Assert
+        await act.Should().ThrowAsync<ArgumentException>();
+        _handler.Requests.Should().BeEmpty();
+    }
+
+    private Task<List<WebhookDeadLetter>> DeadLettersAsync() =>
+        _dbContext.WebhookDeadLetters.AsNoTracking().ToListAsync();
+
+    /// <summary>
+    /// Records every request body and signature header and replays queued responses in order.
+    /// </summary>
+    private sealed class StubHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Queue<Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>> _responses = new();
+
+        public List<CapturedRequest> Requests { get; } = [];
+
+        public void Enqueue(HttpStatusCode statusCode) =>
+            _responses.Enqueue((_, _) => Task.FromResult(new HttpResponseMessage(statusCode)));
+
+        public void Enqueue(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) =>
+            _responses.Enqueue(respond);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null
+                ? Array.Empty<byte>()
+                : await request.Content.ReadAsByteArrayAsync(cancellationToken);
+
+            string? signature = null;
+            if (request.Content is not null && request.Content.Headers.TryGetValues(WebhookClientConstants.SignatureHeaderName, out var values))
+            {
+                signature = values.Single();
+            }
+
+            Requests.Add(new CapturedRequest(body, signature));
+
+            if (_responses.Count == 0)
+            {
+                throw new InvalidOperationException("No stubbed response is queued for this request.");
+            }
+
+            return await _responses.Dequeue()(request, cancellationToken);
+        }
+    }
+
+    private sealed record CapturedRequest(byte[] Body, string? Signature);
+
+    /// <summary>
+    /// In-memory <see cref="IMetricsService"/> that records counter increments and their tags.
+    /// </summary>
+    private sealed class FakeMetricsService : IMetricsService
+    {
+        public List<(string Name, IDictionary<string, string>? Tags)> Counters { get; } = [];
+
+        public void IncrementCounter(string metricName, long value = 1, IDictionary<string, string>? tags = null) =>
+            Counters.Add((metricName, tags is null ? null : new Dictionary<string, string>(tags)));
+
+        public void RecordGauge(string metricName, double value, IDictionary<string, string>? tags = null)
+        {
+        }
+
+        public void RecordTiming(string metricName, long elapsedMs, IDictionary<string, string>? tags = null)
+        {
+        }
+
+        public Task<T> MeasureAsync<T>(string metricName, Func<Task<T>> operation, IDictionary<string, string>? tags = null, CancellationToken cancellationToken = default) =>
+            operation();
+
+        public void RecordHistogram(string metricName, double value, double[] buckets, IDictionary<string, string>? tags = null)
+        {
+        }
+
+        public Task<Dictionary<string, object>> GetMetricsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new Dictionary<string, object>());
+
+        public Task ResetAsync(CancellationToken cancellationToken = default)
+        {
+            Counters.Clear();
+            return Task.CompletedTask;
+        }
+    }
+}
