@@ -5,9 +5,9 @@
 // =====================================================================
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DotnetServiceScaffold.Domain.Models;
@@ -216,10 +216,13 @@ public class WebhookClient : IWebhookClient
                 if (!string.IsNullOrEmpty(eventType))
                     content.Headers.Add(WebhookClientConstants.EventTypeHeader, eventType);
 
-                // Add HMAC-SHA256 signature if secret provided
+                // Sign timestamp, webhook id and body if secret provided. The timestamp is taken per attempt,
+                // so every retry and every replay carries a fresh signature.
                 if (!string.IsNullOrEmpty(webhookSecret))
                 {
-                    var signature = ComputeHmacSignature(json, webhookSecret);
+                    var timestamp = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
+                    var signature = WebhookSignature.Compute(timestamp, webhookId, json, webhookSecret);
+                    content.Headers.Add(WebhookClientConstants.TimestampHeaderName, timestamp.ToString(CultureInfo.InvariantCulture));
                     content.Headers.Add(WebhookClientConstants.SignatureHeaderName, $"{WebhookClientConstants.SignatureAlgorithm}={signature}");
                 }
 
@@ -679,21 +682,6 @@ public class WebhookClient : IWebhookClient
         }
 
         throw new HttpRequestException("Unable to connect to the webhook host.", lastError);
-    }
-
-    /// <summary>
-    /// Computes HMAC-SHA256 signature for the payload.
-    /// </summary>
-    /// <param name="payloadJson">The JSON payload to sign.</param>
-    /// <param name="secret">The secret key for HMAC signing.</param>
-    /// <returns>Base64-encoded HMAC-SHA256 signature.</returns>
-    private static string ComputeHmacSignature(string payloadJson, string secret)
-    {
-        ArgumentException.ThrowIfNullOrEmpty(secret);
-
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
-        var signatureBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(payloadJson));
-        return Convert.ToBase64String(signatureBytes);
     }
 
     /// <summary>

@@ -251,22 +251,84 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
     }
 
     [Fact]
-    public async Task DeliverAsync_SecretProvided_SignsExactBodySentWithHmacSha256()
+    public async Task DeliverAsync_SecretProvided_SignsTimestampWebhookIdAndBodyWithHmacSha256()
     {
         // Arrange
+        var client = CreateClient(new RecordingTimeProvider(Now));
         _handler.Enqueue(HttpStatusCode.OK);
 
         // Act
-        var result = await _client.DeliverAsync(TestWebhookUrl, TestPayload, webhookSecret: TestSecret);
+        var result = await client.DeliverAsync(TestWebhookUrl, TestPayload, webhookSecret: TestSecret);
 
         // Assert
         result.Delivered.Should().BeTrue();
         var request = _handler.Requests.Should().ContainSingle().Subject;
         request.Body.Should().Equal(Encoding.UTF8.GetBytes(TestPayloadJson));
 
+        var timestamp = request.Headers[WebhookClientConstants.TimestampHeaderName];
+        timestamp.Should().Be(Now.ToUnixTimeSeconds().ToString());
+
+        var signedContent = $"{timestamp}.{request.Headers[WebhookClientConstants.WebhookIdHeader]}.{TestPayloadJson}";
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(TestSecret));
-        var expectedSignature = Convert.ToBase64String(hmac.ComputeHash(request.Body));
-        request.Signature.Should().Be($"HMAC-SHA256={expectedSignature}");
+        var expectedSignature = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(signedContent)));
+        request.Headers[WebhookClientConstants.SignatureHeaderName].Should().Be($"HMAC-SHA256={expectedSignature}");
+    }
+
+    [Fact]
+    public async Task WebhookSignature_SignedDelivery_VerifiesWithSameSecretAndRejectsWrongSecret()
+    {
+        // Arrange
+        var request = await DeliverSignedAsync(DateTimeOffset.UtcNow);
+        var body = Encoding.UTF8.GetString(request.Body);
+
+        // Act
+        var verified = WebhookSignature.Verify(body, request.Headers, TestSecret, TimeSpan.FromMinutes(5));
+        var verifiedWithWrongSecret = WebhookSignature.Verify(body, request.Headers, "another-secret", TimeSpan.FromMinutes(5));
+
+        // Assert
+        verified.Should().BeTrue();
+        verifiedWithWrongSecret.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task WebhookSignature_TamperedBody_Fails()
+    {
+        // Arrange
+        var request = await DeliverSignedAsync(DateTimeOffset.UtcNow);
+        var tamperedBody = TestPayloadJson.Replace("42", "43", StringComparison.Ordinal);
+
+        // Act
+        var verified = WebhookSignature.Verify(tamperedBody, request.Headers, TestSecret, TimeSpan.FromMinutes(5));
+
+        // Assert
+        verified.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task WebhookSignature_StaleTimestamp_FailsOutsideToleranceOnly()
+    {
+        // Arrange
+        var request = await DeliverSignedAsync(DateTimeOffset.UtcNow.AddMinutes(-10));
+        var body = Encoding.UTF8.GetString(request.Body);
+
+        // Act
+        var withinTolerance = WebhookSignature.Verify(body, request.Headers, TestSecret, TimeSpan.FromMinutes(15));
+        var outsideTolerance = WebhookSignature.Verify(body, request.Headers, TestSecret, TimeSpan.FromMinutes(5));
+
+        // Assert
+        withinTolerance.Should().BeTrue();
+        outsideTolerance.Should().BeFalse();
+    }
+
+    private async Task<CapturedRequest> DeliverSignedAsync(DateTimeOffset sentAt)
+    {
+        var client = CreateClient(new RecordingTimeProvider(sentAt));
+        _handler.Enqueue(HttpStatusCode.OK);
+
+        var result = await client.DeliverAsync(TestWebhookUrl, TestPayload, webhookSecret: TestSecret);
+
+        result.Delivered.Should().BeTrue();
+        return _handler.Requests.Should().ContainSingle().Subject;
     }
 
     [Fact]
@@ -360,7 +422,7 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
     }
 
     /// <summary>
-    /// Records every request body and signature header and replays queued responses in order.
+    /// Records every request body and content header and replays queued responses in order.
     /// </summary>
     private sealed class StubHttpMessageHandler : HttpMessageHandler
     {
@@ -380,13 +442,16 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
                 ? Array.Empty<byte>()
                 : await request.Content.ReadAsByteArrayAsync(cancellationToken);
 
-            string? signature = null;
-            if (request.Content is not null && request.Content.Headers.TryGetValues(WebhookClientConstants.SignatureHeaderName, out var values))
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (request.Content is not null)
             {
-                signature = values.Single();
+                foreach (var header in request.Content.Headers)
+                {
+                    headers[header.Key] = string.Join(", ", header.Value);
+                }
             }
 
-            Requests.Add(new CapturedRequest(body, signature));
+            Requests.Add(new CapturedRequest(body, headers));
 
             if (_responses.Count == 0)
             {
@@ -397,7 +462,7 @@ public class WebhookClientDeliveryTests : IDisposable, IWebhookClientDeliveryTes
         }
     }
 
-    private sealed record CapturedRequest(byte[] Body, string? Signature);
+    private sealed record CapturedRequest(byte[] Body, IReadOnlyDictionary<string, string> Headers);
 
     /// <summary>
     /// In-memory <see cref="IMetricsService"/> that records counter increments and their tags.

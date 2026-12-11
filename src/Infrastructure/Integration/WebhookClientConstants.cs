@@ -25,6 +25,12 @@ internal static class WebhookClientConstants
     /// <summary>Algorithm used for the HMAC signature.</summary>
     public const string SignatureAlgorithm = "HMAC-SHA256";
 
+    /// <summary>
+    /// HTTP header name for the signing timestamp, in whole seconds since the Unix epoch (UTC). The signature
+    /// covers this value, so receivers can reject requests whose timestamp is outside their tolerance.
+    /// </summary>
+    public const string TimestampHeaderName = "X-Webhook-Timestamp";
+
     /// <summary>HTTP header name for the webhook identifier.</summary>
     public const string WebhookIdHeader = "X-Webhook-Id";
 

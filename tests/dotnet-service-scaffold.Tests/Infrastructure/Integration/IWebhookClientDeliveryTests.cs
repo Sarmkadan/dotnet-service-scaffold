@@ -16,7 +16,7 @@ public interface IWebhookClientDeliveryTests
     Task DeliverAsync_NonRetryableStatus_DeadLetteredAfterSingleAttempt();
     Task DeliverAsync_RetriesExhausted_PersistsDeadLetterWithAllAttempts();
     Task DeliverAsync_CallerCancelled_ReturnsCancelledAndPersistsNothing();
-    Task DeliverAsync_SecretProvided_SignsExactBodySentWithHmacSha256();
+    Task DeliverAsync_SecretProvided_SignsTimestampWebhookIdAndBodyWithHmacSha256();
     Task ReplayDeadLetterAsync_Succeeds_ContinuesNumberingAndResolves();
     Task ReplayDeadLetterAsync_AlreadyResolved_ThrowsInvalidOperationException();
     Task ValidateWebhookUrl_UnsafeOrUnsupportedUrl_ThrowsArgumentException(string webhookUrl);

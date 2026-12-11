@@ -6049,6 +6049,34 @@ string formattedJson = JsonUtility.FormatJson(json);
 Console.WriteLine(formattedJson);
 ```
 
+## WebhookClient
+
+`WebhookClient` posts JSON payloads to external endpoints with retries and dead-letter replay. When a secret is passed to `DeliverAsync`, `SendWebhookAsync` or `ReplayDeadLetterAsync`, each request carries three headers:
+
+| Header | Value |
+|--------|-------|
+| `X-Webhook-Id` | Delivery identifier. Reused when a dead letter is replayed, so receivers can de-duplicate. |
+| `X-Webhook-Timestamp` | Unix time in whole seconds (UTC) when this attempt was signed. Recomputed on every retry and replay. |
+| `X-Signature` | `HMAC-SHA256=<base64>`, where the HMAC-SHA256 key is the secret and the message is `{timestamp}.{webhookId}.{body}` in UTF-8. |
+
+Receivers should verify the signature against the raw request body and reject timestamps outside their tolerance (for example five minutes) to block replay of captured requests:
+
+```csharp
+using DotnetServiceScaffold.Infrastructure.Integration;
+
+var body = await new StreamReader(request.Body).ReadToEndAsync();
+var headers = request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString());
+
+if (!WebhookSignature.Verify(body, headers, webhookSecret, TimeSpan.FromMinutes(5)))
+{
+    return Results.Unauthorized();
+}
+```
+
+`WebhookSignature.Verify` returns `false` when a header is missing or malformed, when the timestamp is outside the tolerance in either direction, or when the signature does not match. It compares signatures in constant time.
+
+**Breaking change:** earlier versions signed only the body, and receivers that check `X-Signature` against the body alone will reject every request. Update them to verify over `{timestamp}.{webhookId}.{body}` and to read `X-Webhook-Timestamp`, or use `WebhookSignature.Verify`.
+
 ## ExternalApiClient
 
 The `ExternalApiClient` is a generic HTTP client for calling external APIs. It handles JSON serialization, error responses, and provides a clean interface for common HTTP operations (GET, POST, PUT, DELETE) with built-in logging and validation. The client automatically deserializes responses into the requested type and throws appropriate exceptions for failed requests.
