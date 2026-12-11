@@ -29,7 +29,8 @@ public class MetricsService : IMetricsService
         {
             [MetricType.Counter] = "counter",
             [MetricType.Gauge]   = "gauge",
-            [MetricType.Timer]   = "timer"
+            [MetricType.Timer]   = "timer",
+            [MetricType.Histogram] = "histogram"
         }.ToFrozenDictionary();
 
     /// <summary>
@@ -182,9 +183,15 @@ public class MetricsService : IMetricsService
     /// </summary>
     /// <param name="metricName">The name of the histogram metric.</param>
     /// <param name="value">The value to record.</param>
-    /// <param name="buckets">The histogram bucket boundaries.</param>
+    /// <param name="buckets">
+    /// The finite upper bounds of the buckets, in any order. They are sorted and stored as a copy;
+    /// the caller's array is not modified. The implicit <c>+Inf</c> bucket is always added.
+    /// </param>
     /// <param name="tags">Optional tags used to distinguish the metric.</param>
-    /// <exception cref="ArgumentException"><paramref name="metricName"/> is empty.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="metricName"/> is empty, <paramref name="buckets"/> is empty, contains NaN or infinity,
+    /// or contains duplicate bounds, or the metric was previously recorded with different bucket bounds.
+    /// </exception>
     /// <exception cref="ArgumentNullException"><paramref name="metricName"/> or <paramref name="buckets"/> is <see langword="null"/>.</exception>
     public void RecordHistogram(string metricName, double value, double[] buckets, IDictionary<string, string>? tags = null)
     {
@@ -192,17 +199,24 @@ public class MetricsService : IMetricsService
         ArgumentNullException.ThrowIfNull(buckets);
         _logger.LogInformation("Starting RecordHistogram for metric {MetricName} with value {Value} and {BucketCount} buckets", metricName, value, buckets.Length);
 
+        var bounds = SortAndValidateBuckets(buckets);
         var key = BuildMetricKey(metricName, tags);
         var tagSet = CopyTags(tags);
 
         _metrics.AddOrUpdate(key,
-            new MetricValue { Name = metricName, Tags = tagSet, Type = MetricType.Histogram, Value = value, Buckets = buckets, Count = 1 },
+            _ => CreateHistogram(metricName, tagSet, bounds, value),
             (_, existing) =>
             {
                 lock (existing.SyncRoot)
                 {
-                    existing.Value += value;
-                    existing.Count++;
+                    if (existing.Type != MetricType.Histogram || !existing.Buckets!.AsSpan().SequenceEqual(bounds))
+                    {
+                        throw new ArgumentException(
+                            $"Histogram metric '{metricName}' was previously recorded with different bucket bounds or a different metric type.",
+                            nameof(buckets));
+                    }
+
+                    ObserveHistogram(existing, value);
                 }
                 return existing;
             });
@@ -259,7 +273,8 @@ public class MetricsService : IMetricsService
                         sum = metric.BucketSum ?? metric.Value,
                         count = metric.Count,
                         buckets = metric.Buckets,
-                        bucketCounts = metric.BucketCounts
+                        // Copy: the stored array is updated in place by RecordHistogram, outside this snapshot.
+                        bucketCounts = (long[])metric.BucketCounts.Clone()
                     },
                     _ => new { type = typeName, name = metric.Name, tags = metric.Tags, value = metric.Value }
                 };
@@ -327,6 +342,77 @@ public class MetricsService : IMetricsService
     private static Dictionary<string, string> CopyTags(IDictionary<string, string>? tags) =>
         tags is null ? new Dictionary<string, string>() : new Dictionary<string, string>(tags, StringComparer.Ordinal);
 
+    /// <summary>
+    /// Returns a sorted copy of the histogram bucket bounds after rejecting bounds that cannot form
+    /// a valid histogram: an empty set, NaN or infinite values (the +Inf bucket is implicit), and duplicates.
+    /// </summary>
+    private static double[] SortAndValidateBuckets(double[] buckets)
+    {
+        if (buckets.Length == 0)
+        {
+            throw new ArgumentException("At least one histogram bucket bound is required.", nameof(buckets));
+        }
+
+        foreach (var bound in buckets)
+        {
+            if (!double.IsFinite(bound))
+            {
+                throw new ArgumentException("Histogram bucket bounds must be finite; the +Inf bucket is added implicitly.", nameof(buckets));
+            }
+        }
+
+        var sorted = (double[])buckets.Clone();
+        Array.Sort(sorted);
+
+        for (var i = 1; i < sorted.Length; i++)
+        {
+            if (sorted[i] == sorted[i - 1])
+            {
+                throw new ArgumentException("Histogram bucket bounds must be unique.", nameof(buckets));
+            }
+        }
+
+        return sorted;
+    }
+
+    private static MetricValue CreateHistogram(string metricName, Dictionary<string, string> tagSet, double[] bounds, double value)
+    {
+        var metric = new MetricValue
+        {
+            Name = metricName,
+            Tags = tagSet,
+            Type = MetricType.Histogram,
+            Buckets = bounds,
+            BucketCounts = new long[bounds.Length]
+        };
+
+        ObserveHistogram(metric, value);
+        return metric;
+    }
+
+    /// <summary>
+    /// Applies one observation. <see cref="MetricValue.BucketCounts"/> is cumulative: an observation
+    /// increments every bucket whose upper bound is greater than or equal to it, so a value equal to a
+    /// bound is counted in that bound's bucket. Observations above the last bound only reach the +Inf
+    /// bucket, which is <see cref="MetricValue.Count"/>. Callers must hold <see cref="MetricValue.SyncRoot"/>
+    /// when the metric is already shared.
+    /// </summary>
+    private static void ObserveHistogram(MetricValue metric, double value)
+    {
+        metric.Value += value;
+        metric.Count++;
+
+        var bounds = metric.Buckets!;
+        var counts = metric.BucketCounts!;
+        for (var i = 0; i < bounds.Length; i++)
+        {
+            if (value <= bounds[i])
+            {
+                counts[i]++;
+            }
+        }
+    }
+
     private static void AppendEscaped(StringBuilder sb, string value)
     {
         foreach (var c in value)
@@ -359,6 +445,11 @@ public class MetricValue
     public long Min { get; set; } = long.MaxValue;
     public long Max { get; set; }
     public double[]? Buckets { get; set; }
+
+    /// <summary>
+    /// Cumulative observation counts for histograms, one per entry in <see cref="Buckets"/> in the same order.
+    /// Each entry counts observations less than or equal to its bound. Null for other metric types.
+    /// </summary>
     public long[]? BucketCounts { get; set; }
     public long? BucketSum { get; set; }
 

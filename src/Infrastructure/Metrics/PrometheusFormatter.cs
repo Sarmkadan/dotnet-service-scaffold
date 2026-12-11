@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Collections;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -18,7 +19,9 @@ namespace DotnetServiceScaffold.Infrastructure.Metrics;
 /// followed by all of its samples, as the exposition format requires. Counter and gauge metrics
 /// contribute one sample per label set. Timer metrics contribute _sum and _count samples to a
 /// summary family, and their minimum and maximum are exposed as separate gauge families
-/// <c>&lt;name&gt;_min_ms</c> and <c>&lt;name&gt;_max_ms</c>.
+/// <c>&lt;name&gt;_min_ms</c> and <c>&lt;name&gt;_max_ms</c>. Histogram metrics contribute cumulative
+/// <c>_bucket</c> samples with an <c>le</c> label, a <c>+Inf</c> bucket equal to the observation count,
+/// and <c>_sum</c> and <c>_count</c> samples to a histogram family.
 /// </summary>
 public sealed class PrometheusFormatter : IPrometheusFormatter
 {
@@ -85,6 +88,10 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
                         $"{metricName}_max_ms{labelStr} {FormatValue(props.GetValueOrDefault("maxMs"))}");
                     break;
 
+                case "histogram":
+                    AddHistogramSamples(families, metricName, labelStr, props);
+                    break;
+
                 default:
                     AddSample(families, metricName, "untyped", "Untyped metric.",
                         $"{metricName}{labelStr} 0");
@@ -107,6 +114,63 @@ public sealed class PrometheusFormatter : IPrometheusFormatter
 
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Adds the <c>_bucket</c>, <c>_sum</c> and <c>_count</c> samples of a histogram. The bucket counts are
+    /// already cumulative, so each <c>le</c> sample is written as-is, followed by the <c>+Inf</c> bucket,
+    /// which equals the total observation count. An entry whose bucket arrays are missing or
+    /// mismatched in length is skipped.
+    /// </summary>
+    private static void AddHistogramSamples(
+        Dictionary<string, MetricFamily> families,
+        string metricName,
+        string labelStr,
+        Dictionary<string, object?> props)
+    {
+        const string help = "Histogram metric.";
+
+        var bounds = ReadNumbers(props.GetValueOrDefault("buckets"));
+        var counts = ReadNumbers(props.GetValueOrDefault("bucketCounts"));
+        if (bounds is null || counts is null || counts.Length != bounds.Length)
+        {
+            return;
+        }
+
+        for (var i = 0; i < bounds.Length; i++)
+        {
+            AddSample(families, metricName, "histogram", help,
+                $"{metricName}_bucket{AppendLabel(labelStr, "le", bounds[i].ToString("G", CultureInfo.InvariantCulture))} {FormatValue(counts[i])}");
+        }
+
+        var total = FormatValue(props.GetValueOrDefault("count"));
+        AddSample(families, metricName, "histogram", help,
+            $"{metricName}_bucket{AppendLabel(labelStr, "le", "+Inf")} {total}");
+        AddSample(families, metricName, "histogram", help,
+            $"{metricName}_sum{labelStr} {FormatValue(props.GetValueOrDefault("sum"))}");
+        AddSample(families, metricName, "histogram", help,
+            $"{metricName}_count{labelStr} {total}");
+    }
+
+    private static string AppendLabel(string labelStr, string name, string value) =>
+        labelStr.Length == 0
+            ? $"{{{name}=\"{value}\"}}"
+            : $"{labelStr[..^1]},{name}=\"{value}\"}}";
+
+    /// <summary>
+    /// Reads a numeric array from either an in-process array (<c>double[]</c>, <c>long[]</c>) or a JSON array.
+    /// Returns <see langword="null"/> when the value is not an array of numbers.
+    /// </summary>
+    private static double[]? ReadNumbers(object? raw) => raw switch
+    {
+        JsonElement { ValueKind: JsonValueKind.Array } json when json.EnumerateArray().All(element => element.ValueKind == JsonValueKind.Number) =>
+            json.EnumerateArray().Select(element => element.GetDouble()).ToArray(),
+        JsonElement => null,
+        string => null,
+        IEnumerable items => items.Cast<object?>()
+            .Select(item => Convert.ToDouble(item, CultureInfo.InvariantCulture))
+            .ToArray(),
+        _ => null
+    };
 
     private static void AddSample(
         Dictionary<string, MetricFamily> families,

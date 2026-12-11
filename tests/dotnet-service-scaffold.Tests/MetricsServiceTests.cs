@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DotnetServiceScaffold.Infrastructure.Metrics;
@@ -441,6 +443,151 @@ public class MetricsServiceTests
         Assert.Equal((double)expectedSum, metric.Value);
         Assert.Equal(0L, metric.Min);
         Assert.Equal(9L, metric.Max);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithValueEqualToUpperBound_CountsInThatBucket()
+    {
+        // Arrange
+        var buckets = new[] { 1.0, 5.0, 10.0 };
+
+        // Act
+        _sut.RecordHistogram("bound_histogram", 5.0, buckets);
+
+        // Assert
+        var metric = GetMetricsInternal()["bound_histogram"];
+        Assert.Equal(new long[] { 0, 1, 1 }, metric.BucketCounts);
+        Assert.Equal(1, metric.Count);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithManyObservations_KeepsBucketCountsCumulative()
+    {
+        // Arrange
+        var buckets = new[] { 1.0, 5.0, 10.0 };
+
+        // Act
+        _sut.RecordHistogram("cumulative_histogram", 0.5, buckets);
+        _sut.RecordHistogram("cumulative_histogram", 3.0, buckets);
+        _sut.RecordHistogram("cumulative_histogram", 7.0, buckets);
+        _sut.RecordHistogram("cumulative_histogram", 50.0, buckets);
+
+        // Assert
+        var metric = GetMetricsInternal()["cumulative_histogram"];
+        Assert.Equal(new long[] { 1, 2, 3 }, metric.BucketCounts);
+        Assert.Equal(4, metric.Count);
+        Assert.Equal(60.5, metric.Value);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithValueAboveLastBound_CountsOnlyInInfBucket()
+    {
+        // Arrange
+        var buckets = new[] { 1.0 };
+
+        // Act
+        _sut.RecordHistogram("overflow_histogram", 2.0, buckets);
+
+        // Assert
+        var metric = GetMetricsInternal()["overflow_histogram"];
+        Assert.Equal(new long[] { 0 }, metric.BucketCounts);
+        Assert.Equal(1, metric.Count);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithUnsortedBuckets_StoresSortedCopyAndLeavesCallerArrayUnchanged()
+    {
+        // Arrange
+        var buckets = new[] { 10.0, 1.0, 5.0 };
+
+        // Act
+        _sut.RecordHistogram("sorted_histogram", 3.0, buckets);
+
+        // Assert
+        var metric = GetMetricsInternal()["sorted_histogram"];
+        Assert.Equal(new[] { 1.0, 5.0, 10.0 }, metric.Buckets);
+        Assert.Equal(new long[] { 0, 1, 1 }, metric.BucketCounts);
+        Assert.Equal(new[] { 10.0, 1.0, 5.0 }, buckets);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithSameBoundsInDifferentOrder_DoesNotThrow()
+    {
+        // Arrange
+        _sut.RecordHistogram("reordered_histogram", 1.0, new[] { 1.0, 5.0 });
+
+        // Act
+        _sut.RecordHistogram("reordered_histogram", 2.0, new[] { 5.0, 1.0 });
+
+        // Assert
+        Assert.Equal(2, GetMetricsInternal()["reordered_histogram"].Count);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithDifferentBoundsForSameMetric_ThrowsArgumentException()
+    {
+        // Arrange
+        _sut.RecordHistogram("conflicting_histogram", 1.0, new[] { 1.0, 5.0 });
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram("conflicting_histogram", 2.0, new[] { 1.0, 10.0 }));
+        Assert.Equal(1, GetMetricsInternal()["conflicting_histogram"].Count);
+    }
+
+    [Fact]
+    public void RecordHistogram_WithEmptyBuckets_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram("empty_buckets", 1.0, Array.Empty<double>()));
+        Assert.Empty(GetMetricsInternal());
+    }
+
+    [Fact]
+    public void RecordHistogram_WithDuplicateBuckets_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram("duplicate_buckets", 1.0, new[] { 1.0, 1.0 }));
+        Assert.Empty(GetMetricsInternal());
+    }
+
+    [Fact]
+    public void RecordHistogram_WithNonFiniteBucket_ThrowsArgumentException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram("infinite_bucket", 1.0, new[] { 1.0, double.PositiveInfinity }));
+        Assert.Throws<ArgumentException>(() => _sut.RecordHistogram("nan_bucket", 1.0, new[] { double.NaN }));
+        Assert.Empty(GetMetricsInternal());
+    }
+
+    [Fact]
+    public async Task GetMetricsAsync_WithHistogram_ReportsHistogramTypeAndCumulativeCounts()
+    {
+        // Arrange
+        _sut.RecordHistogram("snapshot_histogram", 3.0, new[] { 1.0, 5.0 });
+
+        // Act
+        var metrics = await _sut.GetMetricsAsync();
+
+        // Assert
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(metrics["snapshot_histogram"]));
+        Assert.Equal("histogram", json.RootElement.GetProperty("type").GetString());
+        Assert.Equal(1, json.RootElement.GetProperty("count").GetInt64());
+        Assert.Equal(new long[] { 0, 1 }, json.RootElement.GetProperty("bucketCounts").EnumerateArray().Select(e => e.GetInt64()).ToArray());
+    }
+
+    [Fact]
+    public async Task GetMetricsAsync_WithHistogram_SnapshotIsNotAffectedByLaterObservations()
+    {
+        // Arrange
+        _sut.RecordHistogram("frozen_histogram", 3.0, new[] { 5.0 });
+        var snapshot = await _sut.GetMetricsAsync();
+        var before = JsonSerializer.Serialize(snapshot["frozen_histogram"]);
+
+        // Act
+        _sut.RecordHistogram("frozen_histogram", 1.0, new[] { 5.0 });
+
+        // Assert
+        Assert.Equal(before, JsonSerializer.Serialize(snapshot["frozen_histogram"]));
     }
 
     private static Dictionary<string, MetricValue> GetMetricsOf(MetricsService service)

@@ -38,4 +38,9 @@ internal static class PrometheusFormatterTestsConstants
     public const string CountSuffix = "_count";
     public const string MinMsFamily = "app_db_query_min_ms";
     public const string MinMsTypeLine = "# TYPE app_db_query_min_ms gauge";
+    public const string HistogramType = "histogram";
+    public const string RequestDurationKey = "request.duration";
+    public const string RequestDurationFamily = "app_request_duration";
+    public const string RequestDurationTypeLine = "# TYPE app_request_duration histogram";
+    public const string LatencyKey = "latency";
 }

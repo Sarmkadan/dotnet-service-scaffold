@@ -7,6 +7,7 @@
 using DotnetServiceScaffold.Infrastructure.Metrics;
 using DotnetServiceScaffold.Tests.Infrastructure.Metrics;
 using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 /// <summary>
@@ -190,5 +191,72 @@ public class PrometheusFormatterTests : IPrometheusFormatterTests
             name == PrometheusFormatterTestsConstants.DbQueryFamily + PrometheusFormatterTestsConstants.CountSuffix);
         result.Should().Contain(PrometheusFormatterTestsConstants.MinMsTypeLine);
         result.Should().Contain($"{PrometheusFormatterTestsConstants.MinMsFamily} 5");
+    }
+
+    /// <summary>
+    /// Verifies that the Format method emits cumulative le buckets, the +Inf bucket, _sum and _count
+    /// under a single histogram TYPE line, with the le label appended after the series tags.
+    /// </summary>
+    [Fact]
+    public void Format_ShouldEmitBucketsInfSumAndCount_ForHistogramMetric()
+    {
+        // Arrange
+        var metrics = new Dictionary<string, object>
+        {
+            [PrometheusFormatterTestsConstants.RequestDurationKey] = new
+            {
+                type = PrometheusFormatterTestsConstants.HistogramType,
+                name = PrometheusFormatterTestsConstants.RequestDurationKey,
+                tags = new Dictionary<string, string> { ["method"] = "GET" },
+                sum = 60.5,
+                count = 4L,
+                buckets = new[] { 1.0, 5.0, 10.0 },
+                bucketCounts = new long[] { 1, 2, 3 }
+            }
+        };
+
+        // Act
+        var result = _formatter.Format(metrics, PrometheusFormatterTestsConstants.AppPrefix);
+
+        // Assert
+        result.Should().Contain(PrometheusFormatterTestsConstants.RequestDurationTypeLine);
+        result.Should().ContainAll(
+            $"{PrometheusFormatterTestsConstants.RequestDurationFamily}_bucket{{method=\"GET\",le=\"1\"}} 1",
+            $"{PrometheusFormatterTestsConstants.RequestDurationFamily}_bucket{{method=\"GET\",le=\"5\"}} 2",
+            $"{PrometheusFormatterTestsConstants.RequestDurationFamily}_bucket{{method=\"GET\",le=\"10\"}} 3",
+            $"{PrometheusFormatterTestsConstants.RequestDurationFamily}_bucket{{method=\"GET\",le=\"+Inf\"}} 4",
+            $"{PrometheusFormatterTestsConstants.RequestDurationFamily}_sum{{method=\"GET\"}} 60.5",
+            $"{PrometheusFormatterTestsConstants.RequestDurationFamily}_count{{method=\"GET\"}} 4");
+        result.Split(PrometheusFormatterTestsConstants.TypeLinePrefix).Length.Should().Be(2,
+            "a histogram family must have exactly one TYPE line");
+    }
+
+    /// <summary>
+    /// Verifies that a histogram recorded through MetricsService is rendered with cumulative buckets,
+    /// including a value that equals an upper bound, and a +Inf bucket equal to the observation count.
+    /// </summary>
+    [Fact]
+    public async Task Format_ShouldRenderRecordedHistogram_FromMetricsService()
+    {
+        // Arrange
+        var service = new MetricsService(NullLogger<MetricsService>.Instance);
+        var buckets = new[] { 1.0, 5.0, 10.0 };
+        service.RecordHistogram(PrometheusFormatterTestsConstants.LatencyKey, 0.5, buckets);
+        service.RecordHistogram(PrometheusFormatterTestsConstants.LatencyKey, 5.0, buckets);
+        service.RecordHistogram(PrometheusFormatterTestsConstants.LatencyKey, 20.0, buckets);
+        var metrics = await service.GetMetricsAsync();
+
+        // Act
+        var result = _formatter.Format(metrics, PrometheusFormatterTestsConstants.AppPrefix);
+
+        // Assert
+        result.Should().Contain("# TYPE app_latency histogram");
+        result.Should().ContainAll(
+            "app_latency_bucket{le=\"1\"} 1",
+            "app_latency_bucket{le=\"5\"} 2",
+            "app_latency_bucket{le=\"10\"} 2",
+            "app_latency_bucket{le=\"+Inf\"} 3",
+            "app_latency_sum 25.5",
+            "app_latency_count 3");
     }
 }
